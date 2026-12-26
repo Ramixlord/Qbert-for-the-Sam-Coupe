@@ -1,0 +1,145 @@
+; ======================================================================
+;  Loader: shows the loading screen, has the DOS fetch the game, and then
+;  flashes PRESS ANY KEY until one is pressed.
+;
+;  mkdisk.py puts this and the picture in one file, which intro.z80s loads
+;  and jumps to: picture in pages 8 and 9, palettes after it, then
+;  this code, then the part of the picture that has the message in it.  All three are inside 256K, and clear of the game (pages 2-7).
+; ======================================================================
+HMPR:   equ 251
+VMPR:   equ 252
+PICPG:  equ 8
+GAMEPG: equ 2
+MSG:    equ &e400               ; the picture with the message, as mkdisk.py
+MSGAT:  equ &8000+182*128+33    ; made it, and where it goes: with the picture
+MSGW:   equ 54                  ; at &8000
+MSGH:   equ 10
+FLASH:  equ 25                  ; frames on, and off
+PALTAB: equ &55d8               ; the ROM sets the colours from here
+SAFE:   equ &7800               ; free with no BASIC program in memory
+DIFA:   equ &4b50               ; where the DOS leaves the header it found
+HGTHD:  equ 129                 ; DOS: find a file and fetch its header
+HLOAD:  equ 130                 ; DOS: load it
+
+        org &a100
+        dump 1,&2100
+        di
+        ld hl,&a000             ; the 40 bytes after the picture
+        push hl
+        ld de,PALTAB
+        ld bc,40
+        ldir
+        pop hl
+        ld bc,&00f8
+pal1:   ld a,(hl)
+        out (c),a
+        inc hl
+        inc b
+        ld a,b
+        cp 16
+        jr nz,pal1
+        xor a                   ; black border
+        out (254),a
+        ld a,PICPG+&60          ; mode 4
+        out (VMPR),a
+        ld hl,rest              ; the DOS pages memory about, so finish from
+        ld de,SAFE              ; low memory
+        ld bc,restend-rest
+        ldir
+        jp SAFE
+
+rest:   EQU $
+        ei
+        ld ix,file-rest+SAFE    ; (IX is where the DOS looks for the name)
+        rst 8
+        defb HGTHD
+        ld a,GAMEPG
+        out (HMPR),a
+        ld hl,&8000
+        ld a,(DIFA+34)
+        ld c,a
+        ld de,(DIFA+35)
+        ld ix,file-rest+SAFE    ; (IX is where the DOS looks for the name)
+        rst 8
+        defb HLOAD
+        di
+        ld a,PICPG
+        out (HMPR),a
+lret:   call frame-rest+SAFE    ; let go of everything first
+        call keys-rest+SAFE
+        jr nz,lret
+flsh:   call swap-rest+SAFE
+        ld b,FLASH
+flsh1:  push bc
+        call frame-rest+SAFE
+        call keys-rest+SAFE
+        pop bc
+        jr nz,start
+        djnz flsh1
+        jr flsh
+start:  ld a,GAMEPG
+        out (HMPR),a
+        jp &8000
+
+; message for picture, or back again
+swap:   ld hl,MSGAT
+        ld de,MSG
+        ld c,MSGH
+swp1:   ld b,MSGW
+        push hl
+swp2:   ld a,(de)
+        push af
+        ld a,(hl)
+        ld (de),a
+        pop af
+        ld (hl),a
+        inc hl
+        inc de
+        djnz swp2
+        pop hl
+        push de
+        ld de,128
+        add hl,de
+        pop de
+        dec c
+        jr nz,swp1
+        ret
+
+; wait for the next frame
+frame:  in a,(249)              ; still in the last one?
+        and 8
+        jr z,frame
+frm1:   in a,(249)
+        and 8
+        jr nz,frm1
+        ret
+
+; is any key, or a joystick, down?  NZ = yes
+keys:   ld de,&fe00             ; D = row, E collects them
+key1:   ld b,d
+        ld c,254                ; five keys here...
+        in a,(c)
+        cpl
+        and &1f
+        or e
+        ld e,a
+        ld c,249                ; ...and three there
+        in a,(c)
+        cpl
+        and &e0
+        or e
+        ld e,a
+        scf
+        rl d
+        jr c,key1
+        ld bc,&fffe             ; control and the arrows
+        in a,(c)
+        cpl
+        and &1f
+        or e
+        ret
+file:   defb 19
+        defm "qbert         "
+        defs 1
+        defs 64
+restend: EQU $

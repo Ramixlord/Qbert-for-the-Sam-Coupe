@@ -1,0 +1,5708 @@
+; ======================================================================
+;  Q*BERT for the SAM Coupe                              (pyz80 source)
+;
+;  Memory:  pages 2,3   this program, sprites, sound data (0000-7FFF)
+;           pages 4-9   speech                            (paged at 8000)
+;           page  10    title / level artwork             (paged at 8000)
+;           pages 12,13 screen 0 + its sprite save area   (paged at 8000)
+;           pages 14,15 screen 1 + its sprite save area
+;  The game runs at 25 frames a second, double buffered, in mode 4.
+; ======================================================================
+
+LMPR:   equ 250
+HMPR:   equ 251
+VMPR:   equ 252
+CODEPG: equ 2
+SCR0:   equ 12
+SCR1:   equ 14
+SAVE:   equ &e000               ; sprite save slots, above each screen
+SLOT:   equ 160
+UPPER:  equ &f000               ; page text, copied above each screen
+UPOFF:  equ &2800               ; where it is kept in the artwork page
+UPLEN:  equ 4096
+HSUP:   equ &eb00               ; the end of the game, also above each screen
+HSPG:   equ 6                   ; kept behind the last speech clip
+HSOFF:  equ &2000
+UPTUNES: equ &f6a0              ; two of the level tunes
+QUICKUP: equ &fc00              ; quick effects: the bonus for each disc
+GRNUP:  equ &fe00               ; the green ball's tune, played at its own speed
+STACK:  equ &7ffe
+
+; object fields
+oTYPE:  equ 0
+oST:    equ 1
+oROW:   equ 2
+oCOL:   equ 3
+oX:     equ 4
+oY:     equ 5                   ; screen y + 32
+oDIR:   equ 6                   ; 0 UR 1 UL 2 DR 3 DL 4 right 5 left
+oTICK:  equ 7
+oX0:    equ 8
+oY0:    equ 9
+oFLAG:  equ 10                  ; bit0 behind, bit1 leaves pyramid, bit2 onto disc
+oVEL:   equ 11
+oCNT:   equ 12
+oHOP:   equ 13                  ; 2: its hop table, which sets its speed
+OSIZE:  equ 16
+NOBJ:   equ 10
+
+T_Q:    equ 1
+T_RED:  equ 2
+T_GRN:  equ 3
+T_PUR:  equ 4
+T_SNK:  equ 5
+T_SLK:  equ 6
+T_SAM:  equ 7
+T_UGG:  equ 8
+T_WRG:  equ 9
+
+S_IDLE: equ 0
+S_HOP:  equ 1
+S_DROP: equ 2
+S_FALL: equ 3
+S_RIDE: equ 4
+
+        org 0
+        dump CODEPG,0
+        autoexec
+; entered here at 8000 from the DOS; swap ourselves into low memory
+        di
+        ld a,CODEPG+32
+        out (LMPR),a
+        jp start
+
+; TREBQ typed between games: from then on nobody loses a life.  Each letter
+; may still be down when the next one is pressed, but any other key means
+; starting again
+; (called by kbint when a key is down)
+cheatk: ld a,(demo)
+        or a
+        ret z                   ; not in a game
+        ld hl,(cheatp)          ; the next letter
+        ld a,(hl)
+        call keyp
+        jr z,chk1
+        inc hl
+        ld (cheatp),hl
+        ld a,(hl)
+        inc a
+        ret nz
+        inc a                   ; that was the last
+        ld (cheat),a
+        ld hl,fx_life
+        ld (chans),hl
+        jr chk2
+chk1:   call scankey
+        dec hl                  ; still the one before?
+        cp (hl)
+        ret z
+chk2:   ld hl,cheatw
+        ld (cheatp),hl
+        ret
+        ds &38-$
+; ---------------------------------------------------------------- interrupts
+; once a frame for everything, and at five beam lines for the quick sweeps
+; of the hopping sounds, which makes 300 steps a second for those
+int:    push af
+        in a,(249)              ; read at once: the flag soon goes away
+        push bc
+        push de
+        push hl
+        ld b,a
+        in a,(HMPR)
+        push af
+        ld a,SCR0               ; some of the tunes are above the screens
+        out (HMPR),a
+        bit 3,b                 ; low for the frame interrupt
+        jr nz,intln
+        call kbint
+        ld hl,frames
+        inc (hl)
+        ld a,5
+        ld (sndlim),a
+        call sound
+        xor a                   ; the next one is at line 0
+intset: ld (linpos),a
+        out (249),a
+        pop af
+        out (HMPR),a
+        pop hl
+        pop de
+        pop bc
+        pop af
+        ei
+        reti
+intln:  ld a,3                  ; just the first three channels
+        ld (sndlim),a
+        call sound
+        ld a,(linpos)
+        cp 191
+        ld a,255                ; that was the last one in this frame
+        jr z,intset
+        ld a,(linpos)
+        add a,48
+        cp 192
+        jr c,intset
+        dec a
+        jr intset
+linpos: defb 255
+cheat:  defb 0                  ; 1 = infinite lives
+cheatp: defw cheatw             ; how far he has got
+cheatw: defb 20,19,18,60,16,255 ; T R E B Q
+swqmax: defb 0
+hsrow:  defw &ffff              ; places in the table gained in this game
+knocked: defb 0                 ; 1 a ball hit him, 2 the snake, 3 Ugg or Wrongway
+sndlim: defb 5                  ; channels to do; 3 = only the quick effects
+
+; wait for the next frame
+waitfr: push hl
+        push af
+        ld hl,frames
+        ld a,(hl)
+wfr1:   halt
+        cp (hl)
+        jr z,wfr1
+        pop af
+        pop hl
+        ret
+
+frames: defb 0
+lastfl: defb 0
+work:   defb SCR0               ; page of the screen being drawn
+workix: defb 0                  ; 0/1 for the same
+
+start:  ld sp,STACK
+        im 1
+        ld a,255
+        out (249),a             ; no line interrupts
+        xor a
+        out (254),a
+        call palblack
+        ld hl,bss
+        ld de,bss+1
+        ld bc,bssend-bss-1
+        ld (hl),0
+        ldir
+        ld hl,hidef
+        ld de,hitab
+        ld bc,48
+        ldir
+        ld hl,&1d2b
+        ld (seed),hl
+        call sndinit
+        ld a,SCR0
+        call upcopy
+        ld a,SCR1
+        call upcopy
+        ld a,SCR0
+        ld (work),a
+        out (HMPR),a
+        ld a,SCR1+&60
+        out (VMPR),a
+        ei
+        ld a,0
+        call speak              ; "hello, I'm turned on"
+        jp title
+
+; copy the upper block to above screen A
+upcopy: ld (work),a
+        ld de,HSUP
+        ld hl,&8000+HSOFF
+        ld b,(UPPER-HSUP)/64
+        ld a,HSPG
+        call upc
+        ld hl,&8000+UPOFF
+        ld b,UPLEN/64
+        ld a,artpage
+upc:    ld (upcpg+1),a
+upc0:   push bc
+        push de
+upcpg:  ld a,0
+        out (HMPR),a
+        ld de,linebuf
+        ld bc,64
+        ldir
+        pop de
+        push hl
+        ld a,(work)
+        out (HMPR),a
+        ld hl,linebuf
+        ld bc,64
+        ldir
+        pop hl
+        pop bc
+        djnz upc0
+        ret
+
+; ======================================================================
+;  Video
+; ======================================================================
+; show the finished screen, no sooner than 2 frames after the last one
+flip:   ld hl,lastfl
+flipw:  ld a,(frames)
+        sub (hl)
+        cp 2
+        jr nc,flipgo
+        call waitfr
+        jr flipw
+flipgo: cp 3                    ; running late? still change on a frame edge
+        jr c,flipnow
+        call waitfr
+flipnow: ld a,(frames)
+        ld (hl),a
+        ld a,(work)
+        or &60
+        out (VMPR),a
+        and 31
+        xor SCR0^SCR1
+        ld (work),a
+        out (HMPR),a
+        ld a,(workix)
+        xor 1
+        ld (workix),a
+        ret
+
+; draw a new picture with routine HL out of sight, show it with its colours
+; and then copy it to the other screen
+present: call bothgo
+        call flip
+        ld hl,palram
+        call setpal
+        ld hl,&8000
+prs1:   ld a,(work)
+        xor SCR0^SCR1
+        out (HMPR),a
+        push hl
+        ld de,linebuf
+        ld bc,64
+        ldir
+        ld a,(work)
+        out (HMPR),a
+        pop de
+        push hl
+        ld hl,linebuf
+        ld bc,64
+        ldir
+        pop hl
+        ld a,h
+        cp &e0
+        jr nz,prs1
+        ld a,(workix)
+        ld hl,nsaved
+        call addhl
+        ld (hl),0
+        jp pyrdone
+
+; run the drawing routine HL on both screens
+both:   push hl
+        call bothgo
+        call swapw
+        pop hl
+        call bothgo
+swapw:  ld a,(work)
+        xor SCR0^SCR1
+        ld (work),a
+        out (HMPR),a
+        ld a,(workix)
+        xor 1
+        ld (workix),a
+        ret
+bothgo: jp (hl)
+
+cls:    ld hl,&8000
+        ld de,&8001
+        ld bc,24575
+        ld (hl),0
+        ldir
+        ld a,(workix)
+        ld hl,nsaved
+        call addhl
+        ld (hl),0
+        ret
+
+addhl:  add a,l
+        ld l,a
+        ret nc
+        inc h
+        ret
+
+; forget sprites and blank both screens (palette black while we do it)
+newscr: ld hl,0
+        ld (crmsg),hl
+        ld a,2
+        ld (crcnt),a
+        xor a
+        ld (ndraw),a
+        call palblack
+        ld hl,cls
+        jp both
+
+palblack: ld bc,&0ff8
+palb1:  xor a
+        out (c),a
+        dec b
+        jp p,palb1
+        ret
+
+; 16 colours at HL
+setpal: ld bc,&0ff8
+        ld de,15
+        add hl,de
+setp1:  ld a,(hl)
+        out (c),a
+        dec hl
+        dec b
+        jp p,setp1
+        ret
+
+; copy artwork HL (in artpage) to screen address DE
+blit:   ld a,artpage
+        out (HMPR),a
+        ld a,(hl)
+        ld (blitw),a
+        inc hl
+        ld b,(hl)
+        inc hl
+blit1:  push bc
+        push de
+        ld a,artpage
+        out (HMPR),a
+        ld de,linebuf
+        ld a,(blitw)
+        ld c,a
+        ld b,0
+        push bc
+        ldir
+        ld a,(work)
+        out (HMPR),a
+        pop bc
+        pop de
+        push de
+        push hl
+        ld hl,linebuf
+        ldir
+        pop hl
+        ex (sp),hl
+        ld de,128
+        add hl,de
+        ex de,hl
+        pop hl
+        pop bc
+        djnz blit1
+        ld a,(work)
+        out (HMPR),a
+        ret
+blitw:  defb 0
+
+; ---------------------------------------------------------------- text
+; string at HL: records of  y, x(bytes), colour, text..., 0   list ends with 255
+texts:  ld a,(hl)
+        cp 255
+        ret z
+        ld d,a
+        inc hl
+        ld e,(hl)
+        inc hl
+        ld a,(hl)
+        inc hl
+        call setink
+        call yx
+text1:  ld a,(hl)
+        inc hl
+        or a
+        jr z,texts
+        call pchar
+        jr text1
+
+; D=y E=x byte -> DE screen address
+yx:     srl d
+        ld a,0
+        rra
+        or e
+        ld e,a
+        set 7,d
+        ret
+
+setink: push hl
+        push de
+        ld e,a
+        rlca
+        rlca
+        rlca
+        rlca
+        ld d,a
+        ld hl,inktab
+        ld (hl),0
+        inc hl
+        ld (hl),e
+        inc hl
+        ld (hl),d
+        inc hl
+        or e
+        ld (hl),a
+        pop de
+        pop hl
+        ret
+
+; character A at DE, DE moves right
+; codes 1 to 14 print the name of the key for action 0 to 13
+pchar:  cp 32
+        jr c,pckey
+        push hl
+        push de
+        push bc
+        sub 32
+        ld l,a
+        ld h,0
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        ld bc,font
+        add hl,bc
+        ld b,8
+pch1:   push bc
+        push de
+        ld c,(hl)
+        inc hl
+        push hl
+        ld h,inktab/256
+        ld b,4
+pch2:   xor a
+        rl c
+        rla
+        rl c
+        rla
+        add a,inktab\256
+        ld l,a
+        ld a,(hl)
+        ld (de),a
+        inc e
+        djnz pch2
+        pop hl
+        pop de
+        ld a,e
+        add a,128
+        ld e,a
+        jr nc,pch3
+        inc d
+pch3:   pop bc
+        djnz pch1
+        pop bc
+        pop de
+        ld a,e
+        add a,4
+        ld e,a
+        pop hl
+        ret
+
+pckey:  push hl
+        ld hl,keymap-1
+        call addhl
+        ld a,(hl)
+        call pkname
+        pop hl
+        ret
+; name of key A (up to 3 letters) at DE
+pkname: push hl
+        push bc
+        ld c,a
+        ld hl,keynames
+        call addhl
+        ld a,c
+        call addhl
+        ld a,c
+        call addhl
+        ld b,3
+pkn1:   ld a,(hl)
+        inc hl
+        cp 32
+        call nz,pchar
+        djnz pkn1
+        pop bc
+        pop hl
+        ret
+
+; packed BCD, B bytes from HL (most significant first), at DE, zeros blanked
+pbcd:   ld c,0
+pbcd1:  ld a,(hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        call pbcd2
+        ld a,b
+        dec a
+        jr nz,pbcd0
+        ld c,1                  ; always show the last digit
+pbcd0:  ld a,(hl)
+        call pbcd2
+        inc hl
+        djnz pbcd1
+        ret
+pbcd2:  and 15
+        jr nz,pbcd3
+        bit 0,c
+        jr nz,pbcd3
+        ld a,32
+        jp pchar
+pbcd3:  ld c,1
+        add a,48
+        jp pchar
+
+; A (0-99) at DE
+pnum:   ld b,-1
+pnum1:  inc b
+        sub 10
+        jr nc,pnum1
+        add a,58
+        push af
+        ld a,b
+        or a
+        jr z,pnum2
+        add a,48
+        call pchar
+pnum2:  pop af
+        jp pchar
+
+; ---------------------------------------------------------------- cubes
+; B=row C=col -> A=index
+cubeix: ld a,b
+        push hl
+        ld hl,rowst
+        call addhl
+        ld a,(hl)
+        add a,c
+        pop hl
+        ret
+rowst:  defb 0,1,3,6,10,15,21,28
+
+; B=row C=col -> DE = screen address of the cube's top left
+cubexy: ld a,b                  ; y = 14+24*row
+        add a,a
+        add a,b
+        add a,a
+        add a,a
+        add a,a
+        add a,14
+        ld d,a
+        ld a,c                  ; x = 56-8*row+16*col bytes
+        add a,a
+        sub b
+        add a,a
+        add a,a
+        add a,a
+        add a,56
+        ld e,a
+        jp yx
+
+; fill the diamond at DE with byte C on the left and B on the right
+rhomb:  push de
+        push hl
+        ld hl,rhtab
+rh1:    ld a,(hl)
+        or a
+        jr z,rh9
+        inc hl
+        push de
+        push hl
+        ld l,a                  ; half width in bytes
+        ld a,8
+        sub l
+        add a,e
+        ld e,a
+        ex de,hl
+        ld a,e
+rh2:    ld (hl),c
+        inc l
+        dec a
+        jr nz,rh2
+rh3:    ld (hl),b
+        inc l
+        dec e
+        jr nz,rh3
+        pop hl
+        pop de
+        ld a,e
+        add a,128
+        ld e,a
+        jr nc,rh1
+        inc d
+        jr rh1
+rh9:    pop hl
+        pop de
+        ret
+rhtab:  defb 1,2,3,4,5,6,7,8,8,7,6,5,4,3,2,1,0
+
+; a whole cube at DE with top colour byte A
+cube:   push af
+        push de
+        ld hl,2048
+        add hl,de
+        ex de,hl                ; 16 lines down, then work up
+        ld b,16
+cube1:  push bc
+        ld bc,&3311             ; right face 3, left face 1
+        call rhomb
+        pop bc
+        ld a,e
+        sub 128
+        ld e,a
+        jr nc,cube2
+        dec d
+cube2:  djnz cube1
+        pop de
+        pop af
+        ld c,a
+        ld b,a
+        jp rhomb
+
+; state 0-2 -> colour byte
+topcol: ld hl,topc
+        call addhl
+        ld a,(hl)
+        ret
+
+; draw every cube in use
+drawpyr: ld bc,0
+dpy1:   call cubeix
+        ld l,a
+        ld h,0
+        ld de,cubes
+        add hl,de
+        ld a,(hl)
+        cp 255
+        jr z,dpy2
+        push bc
+        push hl
+        call cubexy
+        pop hl
+        ld a,(hl)
+        call topcol
+        call cube
+        pop bc
+dpy2:   inc c
+        ld a,b
+        cp c
+        jr nc,dpy1
+        ld c,0
+        inc b
+        ld a,b
+        cp 7
+        jr nz,dpy1
+pyrdone: ld a,(workix)           ; this screen now matches
+        call shownp
+        ld hl,cubes
+        ld bc,28
+        ldir
+        ret
+; screen A -> DE = record of the colours drawn on it
+shownp: ld de,shown
+        or a
+        ret z
+        ld de,shown+32
+        ret
+
+; repaint any cube tops that have changed since this screen was drawn
+upcubes: ld a,(workix)
+        call shownp
+        ld hl,cubes
+        ld bc,0
+upc1:   ld a,(de)
+        cp (hl)
+        jr z,upc2
+        ld a,(hl)
+        ld (de),a
+        push hl
+        push de
+        push bc
+        push af
+        call cubexy
+        pop af
+        call topcol
+        ld c,a
+        ld b,a
+        call rhomb
+        pop bc
+        pop de
+        pop hl
+upc2:   inc hl
+        inc de
+        inc c
+        ld a,b
+        cp c
+        jr nc,upc1
+        ld c,0
+        inc b
+        ld a,b
+        cp 7
+        jr nz,upc1
+        ret
+
+; ---------------------------------------------------------------- sprites
+; draw list entry: x, y+32, sprite, flags(bit0 = behind the scenery)
+; A=sprite B=x C=y+32 D=flags
+addspr: ld hl,ndraw
+        ld e,(hl)
+        inc (hl)
+        ld l,e
+        ld h,0
+        add hl,hl
+        add hl,hl
+        push de
+        ld de,dlist
+        add hl,de
+        pop de
+        ld (hl),b
+        inc hl
+        ld (hl),c
+        inc hl
+        ld (hl),a
+        inc hl
+        ld (hl),d
+        ret
+
+; put back what was under the sprites on this screen, last first
+unspr:  ld a,(workix)
+        ld hl,nsaved
+        call addhl
+        ld a,(hl)
+        ld (hl),0
+        or a
+        ret z
+uns1:   dec a
+        push af
+        call slotp
+        ld b,(hl)               ; lines
+        inc hl
+        ld a,b
+        or a
+        jr z,uns9
+        ld c,(hl)               ; width 8 or 9
+        inc hl
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        ld a,c
+        cp 9
+        jr z,uns3
+        ld c,255                ; ldi must not disturb b
+uns2:   FOR 8,ldi
+        inc c
+        ld c,255
+        ld a,e
+        add a,120
+        ld e,a
+        jr nc,uns2b
+        inc d
+uns2b:  djnz uns2
+        jr uns9
+uns3:   ld c,255
+uns4:   FOR 9,ldi
+        ld c,255
+        ld a,e
+        add a,119
+        ld e,a
+        jr nc,uns4b
+        inc d
+uns4b:  djnz uns4
+uns9:   pop af
+        jr nz,uns1
+        ret
+
+; save slot A -> HL  (flags kept from caller's DEC via push af)
+slotp:  ld l,a
+        ld h,0
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        add hl,hl               ; *32
+        ld d,h
+        ld e,l
+        add hl,hl
+        add hl,hl               ; *128
+        add hl,de               ; *160
+        ld de,SAVE
+        add hl,de
+        ret
+
+; save under and draw everything in the draw list
+drspr:  ld a,(ndraw)
+        or a
+        ret z
+        ld b,a
+        ld ix,dlist
+        xor a
+drs1:   push bc
+        push af
+        call slotp
+        push hl                 ; slot
+        ld (hl),0
+        ld a,(ix+1)             ; vertical clip
+        ld c,0                  ; lines skipped
+        ld b,16
+        sub 32
+        jr nc,drs2
+        neg
+        cp 16
+        jp nc,drs9
+        ld c,a
+        ld a,16
+        sub c
+        ld b,a
+        xor a
+drs2:   cp 192
+        jp nc,drs9
+        ld d,a
+        cp 177
+        jr c,drs3
+        ld a,192
+        sub d
+        ld b,a
+drs3:   ld a,(ix+0)
+        srl a
+        ld e,a
+        push af                 ; carry = odd pixel
+        call yx
+        pop af
+        pop hl
+        push hl
+        ld (hl),b
+        inc hl
+        ld a,8
+        jr nc,drs4
+        inc a
+drs4:   ld (hl),a
+        inc hl
+        ld (hl),e
+        inc hl
+        ld (hl),d
+        inc hl
+        push bc
+        push de
+        ex de,hl
+        cp 9
+        jr z,drs6
+; --- even position, 8 bytes wide
+        ld c,255
+drs5:   FOR 8,ldi
+        ld c,255
+        ld a,l
+        add a,120
+        ld l,a
+        jr nc,drs5b
+        inc h
+drs5b:  djnz drs5
+        pop hl                  ; screen
+        pop bc
+        push hl
+        ld a,(ix+2)             ; sprite address = base + id*128 + skip*8
+        ld h,a
+        ld l,0
+        srl h
+        rr l
+        ld a,c
+        add a,a
+        add a,a
+        add a,a
+        ld e,a
+        ld d,0
+        add hl,de
+        ld de,spreven
+        add hl,de
+        ex de,hl
+        pop hl
+        bit 0,(ix+3)
+        jr nz,drs5bh
+        call sprd8
+        jr drs9
+drs5bh: ld a,8
+        jr drsbh
+; --- odd position, 9 bytes wide
+drs6:   ld c,255
+drs7:   FOR 9,ldi
+        ld c,255
+        ld a,l
+        add a,119
+        ld l,a
+        jr nc,drs7b
+        inc h
+drs7b:  djnz drs7
+        pop hl
+        pop bc
+        push hl
+        ld l,(ix+2)             ; base + id*144 + skip*9
+        ld h,0
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        ld d,h
+        ld e,l
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        add hl,de
+        ld a,c
+        add a,a
+        add a,a
+        add a,a
+        add a,c
+        ld e,a
+        ld d,0
+        add hl,de
+        ld de,sprodd
+        add hl,de
+        ex de,hl
+        pop hl
+        bit 0,(ix+3)
+        jr nz,drs7bh
+        call sprd9
+        jr drs9
+drs7bh: ld a,9
+drsbh:  call sprbh
+drs9:   pop hl
+        ld bc,4
+        add ix,bc
+        pop af
+        inc a
+        pop bc
+        dec b
+        jp nz,drs1
+        ld c,a
+        ld a,(workix)
+        ld hl,nsaved
+        call addhl
+        ld (hl),c
+        ret
+
+; DE=data HL=screen B=lines
+sprd8:  ld a,b
+        ld b,masktab/256
+sp8l:   ex af,af'
+    sp8x: EQU FOR 8
+        ld a,(de)
+        ld c,a
+        ld a,(bc)
+        and (hl)
+        or c
+        ld (hl),a
+        inc de
+        inc l
+    NEXT sp8x
+        ld a,l
+        add a,120
+        ld l,a
+        jr nc,sp8n
+        inc h
+sp8n:   ex af,af'
+        dec a
+        jp nz,sp8l
+        ret
+sprd9:  ld a,b
+        ld b,masktab/256
+sp9l:   ex af,af'
+    sp9x: EQU FOR 9
+        ld a,(de)
+        ld c,a
+        ld a,(bc)
+        and (hl)
+        or c
+        ld (hl),a
+        inc de
+        inc l
+    NEXT sp9x
+        ld a,l
+        add a,119
+        ld l,a
+        jr nc,sp9n
+        inc h
+sp9n:   ex af,af'
+        dec a
+        jp nz,sp9l
+        ret
+; behind: only touches background (colour 0) pixels.  A=width
+sprbh:  ld (sbhw+1),a
+        cpl
+        add a,129
+        ld (sbhs+1),a
+sbh1:   push bc
+sbhw:   ld b,8
+sbh2:   push bc
+        ld b,masktab/256
+        ld c,(hl)
+        ld a,(bc)
+        ex de,hl
+        and (hl)
+        ex de,hl
+        or c
+        ld (hl),a
+        pop bc
+        inc de
+        inc l
+        djnz sbh2
+        ld a,l
+sbhs:   add a,120
+        ld l,a
+        jr nc,sbh3
+        inc h
+sbh3:   pop bc
+        djnz sbh1
+        ret
+
+; discs are painted straight onto the background, on their own side of it
+drdiscs: ld a,(anim)
+        rrca
+        rrca
+        and 3
+        add a,58
+        ld (discid),a
+        ld b,6
+        ld a,(discl)
+        ld c,a
+        ld hl,discxl
+        call drd1
+        ld b,7
+        ld a,(discr)
+        ld c,a
+        ld hl,discxr
+drd1:   ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        srl c
+        jr nc,drd2
+        push bc
+        push hl
+        call drdisc
+        pop hl
+        pop bc
+drd2:   djnz drd1
+        ret
+; opaque 16x10 (the rest of the tile is empty) at DE
+drdisc: ld a,(discid)
+        ld h,a
+        ld l,0
+        srl h
+        rr l
+        ld bc,spreven+4*8
+        add hl,bc
+        ld b,12
+        ld c,255
+drd3:   FOR 8,ldi
+        ld c,255
+        ld a,e
+        add a,120
+        ld e,a
+        jr nc,drd4
+        inc d
+drd4:   djnz drd3
+        ret
+; screen addresses: x=104-16n / 136+16n, y=24n-1, +4 lines
+discxl: EQU $
+    dli: EQU FOR 6
+        defw &8000+(24*dli+3)*128+52-8*dli
+    NEXT dli
+discxr: EQU $
+    dri: EQU FOR 7
+        defw &8000+(24*dri+3)*128+68+8*dri
+    NEXT dri
+
+; remove disc: A=row, side in C (0 left 1 right), on both screens
+undisc: push bc
+        push af
+        ld b,a
+        ld a,1
+        jr z,und1
+und0:   add a,a
+        djnz und0
+und1:   ld b,a
+        bit 0,c
+        ld hl,discl
+        jr z,und2
+        inc hl
+und2:   ld a,b
+        cpl
+        and (hl)
+        ld (hl),a
+        pop af
+        pop bc
+        ld hl,discxl
+        bit 0,c
+        jr z,und3
+        ld hl,discxr
+und3:   add a,a
+        call addhl
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        ld (undadr),de
+        ld a,2
+        ld (undcnt),a
+        ret
+; called each frame before sprites are drawn
+undstep: ld hl,undcnt
+        ld a,(hl)
+        or a
+        ret z
+        dec (hl)
+        ld de,(undadr)
+        ld b,12
+und4:   push bc
+        ld h,d
+        ld l,e
+        ld b,8
+        xor a
+und5:   ld (hl),a
+        inc l
+        djnz und5
+        ld hl,128
+        add hl,de
+        ex de,hl
+        pop bc
+        djnz und4
+        ret
+
+; ---------------------------------------------------------------- one displayed frame
+render: call unspr
+        call undstep
+        call upcubes
+        call drdiscs
+        ld a,(huddirt)
+        or a
+        call nz,hudupd
+        call drspr
+        ld hl,anim
+        inc (hl)
+        jp flip
+
+; ======================================================================
+;  Sound: five independent channels, each fed 2 bytes per 50Hz frame, or
+;  six times as often for effects stored below snd_quick
+;  0 player   1 enemies   2,3,4 tunes
+; ======================================================================
+; write E to SAA register D
+saa:    ld bc,511
+        out (c),d
+        dec b
+        out (c),e
+        ret
+
+; the same while the interrupt is running
+saadi:  di
+        call saa
+        ei
+        ret
+
+sndinit: ld hl,saatab
+sndi1:  ld d,(hl)
+        inc hl
+        ld a,d
+        cp 255
+        jr z,sndi2
+        ld e,(hl)
+        inc hl
+        call saa
+        jr sndi1
+sndi2:  ld hl,chans
+        ld b,10
+sndi3:  ld (hl),0
+        inc hl
+        djnz sndi3
+        ret
+saatab: defb 28,2, 0,0,1,0,2,0,3,0,4,0,5,0, 21,0, 22,0, 24,0, 25,0, 20,&1f, 28,1, 255
+
+sound:  ld hl,chans
+        xor a
+snd1:   ld (chno),a
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        ld a,d
+        or a
+        jp z,snd9
+        ld a,(sndlim)           ; between frames only the quick ones move on
+        cp 3
+        ld a,d
+        jr nz,sndg
+        cp QUICKUP/256
+        jr nc,sndg
+        ld a,e
+        sub snd_quick\256
+        ld a,d
+        sbc a,snd_quick/256
+        jp nc,snd9
+        jr snd0
+sndg:   cp GRNUP/256            ; the green ball's tune: a step only when
+        jr c,snd0               ; grnacc overflows
+        ld a,(grnrate)
+        ld c,a
+        ld a,(grnacc)
+        add a,c
+        ld (grnacc),a
+        jp nc,snd9
+snd0:   push hl
+        ex de,hl
+        ld e,(hl)               ; frequency
+        inc hl
+        ld a,(hl)
+        inc hl
+        ld (chval),a
+        ld (chptr),hl
+        cp &80
+        jr z,snd5
+        cp &81
+        jr z,snd6
+        ld a,(chno)
+        add a,8
+        ld d,a
+        call saa
+        ld a,(chno)             ; octaves are shared two to a register
+        srl a
+        ld hl,octs
+        jr nc,snd2
+        call addhl
+        ld a,(chval)
+        and &70
+        ld c,a
+        ld a,(hl)
+        and &07
+        jr snd3
+snd2:   call addhl
+        ld a,(chval)
+        rrca
+        rrca
+        rrca
+        rrca
+        and 7
+        ld c,a
+        ld a,(hl)
+        and &70
+snd3:   or c
+        ld (hl),a
+        ld e,a
+        ld a,l
+        sub octs\256
+        add a,16
+        ld d,a
+        call saa
+        ld a,(chval)
+        and 15
+        ld c,a
+        rlca
+        rlca
+        rlca
+        rlca
+        or c
+        ld e,a
+        ld a,(chno)
+        ld d,a
+        call saa
+        ld de,(chptr)
+snd4:   pop hl
+        ld (hl),d
+        dec hl
+        ld (hl),e
+        inc hl
+snd9:   inc hl
+        ld a,(chno)
+        inc a
+        ld de,sndlim
+        ex de,hl
+        cp (hl)
+        ex de,hl
+        jp nz,snd1
+        ret
+snd5:   ld e,0                  ; end of the track: silence
+        ld a,(chno)
+        ld d,a
+        call saa
+        ld de,0
+        jr snd4
+snd6:   ld hl,grnrate           ; round again, a little faster
+        ld a,(hl)
+        add a,6
+        ld (hl),a
+        ld de,GRNUP
+        jr snd4
+grnrate: defb 0
+grnacc: defb 0
+
+; start effect HL on the player / enemy channel
+fxq:    di
+        ld (chans),hl
+        ei
+        ret
+fxe:    push hl                 ; nothing drowns out the snake's fall
+        ld hl,(chans+2)
+        ld de,fx_snkfall
+        or a
+        sbc hl,de
+        ld de,fx_prize-fx_snkfall
+        or a
+        sbc hl,de
+        pop hl
+        ret c
+        di
+        ld (chans+2),hl
+        ei
+        ret
+; the green ball's tune, or its ending, on a channel that is free in play
+greenend: ld hl,fx_greenend
+        ld a,76
+        jr grn1
+greenst: ld hl,GRNUP
+        ld a,57
+grn1:   ld (grnrate),a
+grn2:   di
+        ld (chans+4),hl
+        ei
+        ret
+; start the tune whose three voices are listed at HL
+music:  ld de,chans+4
+        di
+        ld bc,6
+        ldir
+        ei
+        ret
+; stop the tune that is playing
+musoff: ld hl,tn_off
+        jr music
+tn_off: defw fx_hit-2,fx_hit-2,fx_hit-2
+tn_win: defw tn_win0,fx_hit-2,fx_hit-2
+tn_lev1: defw tn_start0,tn_start1,tn_start2
+tn_lev2: defw tn_level0,tn_level1,tn_level2
+tn_lev3: defw tn_third0,tn_third1,tn_third2
+tn_over: defw tn_over0,tn_over1,tn_over2
+
+; ---------------------------------------------------------------- speech
+; Play clip A.  With tone and noise off and the envelope generator held at
+; its maximum, SAA channels 2 and 5 become two 3-bit DACs; together they
+; give 15 levels.  Each sample takes the same time whether or not the
+; display is slowing the memory down: the line counter says which it is.
+speak:  call spkinit
+        call spkrun
+spkend: call sndinit
+        ld a,(work)
+        out (HMPR),a
+        ld a,(frames)
+        ld (lastfl),a
+        ei
+        ret
+; clip A -> HL = data, BC = bytes; its page switched in, interrupts off
+spkinit: ld l,a
+        add a,a
+        add a,a
+        add a,l
+        ld hl,smptab
+        call addhl
+        di
+        push hl
+        call sndinit
+        ld de,&1400             ; tone off
+        call saa
+        ld de,&1882
+        call saa
+        ld de,&1982
+        call saa
+        pop hl
+        ld a,(hl)
+        out (HMPR),a
+        inc hl
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        ld c,(hl)
+        inc hl
+        ld b,(hl)
+        ex de,hl
+        ret
+spkrun: push bc
+        ld a,(hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        call spkout
+        ld a,(hl)
+        call spkout
+        inc hl
+        pop bc
+        dec bc
+        ld a,b
+        or c
+        jr nz,spkrun
+        ret
+; the coin dropping, in 1/30 s pieces so that another coin is not missed
+coinsnd: ld a,COINCLIP
+        call spkinit
+        ld a,c                  ; pieces of 128 bytes; the odd end is silence
+        rlca
+        ld a,b
+        rla
+        ld b,a
+csn1:   push bc
+        ld bc,128
+        call spkrun
+        call coinkey
+        pop bc
+        jr nz,coinsnd           ; another one: start again
+        djnz csn1
+        jp spkend
+; swearing between games, in pieces like the coin, so that any key cuts it
+; short.  NZ = it was cut short
+swearq: ld (swqmax),a          ; A = longest time, in 1/62 s
+        ld a,r
+        ld hl,frames
+        add a,(hl)
+        and 7
+        add a,3
+        call spkinit
+        ld a,c                  ; pieces of 64 bytes, 1/62 s
+        rlca
+        rlca
+        and 3
+        ld e,a
+        ld a,b
+        add a,a
+        add a,a
+        or e
+        ld b,a
+        ld a,(swqmax)           ; no more than this many
+        cp b
+        jr nc,swq2
+        ld b,a
+swq2:   push bc
+        ld bc,64
+        call spkrun
+        call anyq               ; whatever it is, tkeys sees to it next
+        jr nz,swq4
+swqd:   pop bc
+        djnz swq2
+        call spkend
+        xor a
+        ret
+swq4:   pop bc
+        call spkend
+        or 1
+        ret
+; is any key, or a joystick, down?  NZ = yes.  Uses A and E
+anyq:   xor a                   ; eight rows at once
+        in a,(254)
+        or &e0
+        ld e,a
+        xor a
+        in a,(249)
+        or &1f
+        and e
+        ld e,a
+        ld a,255                ; control and the arrows
+        in a,(254)
+        or &e0
+        and e
+        inc a
+        ret
+spkout: and 15
+        add a,a
+        ld e,a
+        ld d,0
+        push hl
+        ld hl,dactab
+        add hl,de
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        ld bc,511
+        ld a,2
+        out (c),a
+        dec b
+        out (c),e
+        inc b
+        ld a,5
+        out (c),a
+        dec b
+        out (c),d
+        ld bc,&01f8             ; HPEN: beam line, 192 when off the screen
+        in a,(c)
+        ld b,SPKSCR
+        cp 192
+        jr c,spkd
+        ld b,SPKBRD
+spkd:   djnz spkd
+        pop hl
+        ret
+SPKSCR: equ 18
+SPKBRD: equ 21
+dactab: EQU $
+    dac: EQU FOR 15
+        defb (dac+1)/2*2*17, (dac/2)*2*17
+    NEXT dac
+        defb 0,0
+
+; random swear word
+swear:  call rnd
+        and 7                   ; eight phrases, all in his own voice
+        add a,3
+        jp speak
+
+; ======================================================================
+;  Input
+; ======================================================================
+rnd:    push hl
+        ld hl,(seed)
+        ld a,h
+        rra
+        ld a,l
+        rra
+        xor h
+        ld h,a
+        ld a,l
+        rra
+        ld a,h
+        rra
+        xor l
+        ld l,a
+        xor h
+        ld h,a
+        ld (seed),hl
+        ld a,(attract)          ; the demonstration must come out the same
+        or a
+        ld a,l
+        jr nz,rnd1
+        ld a,r
+        xor l
+rnd1:   pop hl
+        ret
+
+; Keys are numbered row*8+bit.  keymap says which key does what:
+A_P1:   equ 0                   ; to 3: player 1 up-left, up-right, down-left, down-right
+A_P2:   equ 4                   ; to 7: the same for player 2
+A_FIRE: equ 8
+A_COIN: equ 9
+A_ONE:  equ 10
+A_TWO:  equ 11
+A_PAUSE: equ 12
+A_QUIT: equ 13
+NACT:   equ 14
+K_K:    equ 50                  ; K opens the redefine page
+K_RET:  equ 48
+keymap: defb 16,17,8,9, 43,42,51,50, 56, 36,24,25, 40,29
+joym1:  defb 31                 ; joystick 1 is really keys 6-0, and 2 is
+joym2:  defb 31                 ; 1-5: ignore any that have another use
+
+; is jump key A (0-3) of the player whose turn it is down?
+pact:   push hl
+        ld hl,curpl
+        bit 0,(hl)
+        pop hl
+        jr z,act
+        add a,A_P2
+; is action A's key down?  NZ = yes.  Keeps BC DE HL
+act:    push hl
+        ld hl,keymap
+        call addhl
+        ld a,(hl)
+        pop hl
+; the same for key A
+keyp:   push hl
+        push bc
+        ld c,a
+        and 7
+        ld hl,bittab
+        call addhl
+        ld b,(hl)
+        ld a,b                  ; three keys in each row are on another port
+        cp 32
+        ld a,c
+        ld c,&fe
+        jr c,kyp1
+        ld c,&f9
+kyp1:   rrca
+        rrca
+        rrca
+        and 15
+        ld hl,kyrows
+        call addhl
+        ld a,b
+        ld b,(hl)
+        ld l,a
+        in a,(c)
+        cpl
+        and l
+        pop bc
+        pop hl
+        ret
+bittab: defb 1,2,4,8,16,32,64,128
+kyrows: defb &fe,&fd,&fb,&f7,&ef,&df,&bf,&7f,&ff
+
+; raw controls -> A: bit0 up 1 down 2 left 3 right 4 fire.  The jump keys
+; count as left or right, for picking letters in the high scores
+rdkeys: push bc
+        ld e,0
+        ld a,A_FIRE
+        call act
+        jr nz,rdk0
+        ld a,K_RET              ; return will always do as well
+        call keyp
+        jr z,rdk0a
+rdk0:   set 4,e
+rdk0a:  ld b,4
+rdk0b:  ld a,b
+        dec a
+        call pact
+        jr z,rdk0d
+        set 2,e                 ; 4,3,2,1 = DR DL UR UL
+        bit 0,b
+        jr nz,rdk0d
+        res 2,e
+        set 3,e
+rdk0d:  djnz rdk0b
+        ld a,(joym1)            ; joystick 1 = 6 left 7 right 8 down 9 up 0 fire
+        ld d,a
+        ld bc,&effe
+        in a,(c)
+        cpl
+        and d
+        ld d,a
+        bit 0,d
+        jr z,rdk1
+        set 4,e
+rdk1:   bit 1,d
+        jr z,rdk2
+        set 0,e
+rdk2:   bit 2,d
+        jr z,rdk3
+        set 1,e
+rdk3:   bit 3,d
+        jr z,rdk4
+        set 3,e
+rdk4:   bit 4,d
+        jr z,rdk5
+        set 2,e
+rdk5:   ld a,(curpl)
+        or a
+        jr z,rdk7
+        ld a,(joym2)
+        ld d,a
+        ld b,&f7                ; player two may use joystick 2
+        in a,(c)                ; = 1 left 2 right 3 down 4 up 5 fire
+        cpl
+        and d
+        ld d,a
+        bit 0,d
+        jr z,rdj1
+        set 2,e
+rdj1:   bit 1,d
+        jr z,rdj2
+        set 3,e
+rdj2:   bit 2,d
+        jr z,rdj3
+        set 1,e
+rdj3:   bit 3,d
+        jr z,rdj4
+        set 0,e
+rdj4:   bit 4,d
+        jr z,rdk7
+        set 4,e
+rdk7:   pop bc
+        ld a,e
+        ret
+
+; work out which way the player wants to go -> qwant (255 none)
+input:  ld b,4                  ; the four jump keys come first
+inp1:   ld a,4
+        sub b
+        call pact
+        jr nz,inp2
+        djnz inp1
+        jr inp3
+inp2:   ld a,4                  ; UL UR DL DR = directions 1 0 3 2
+        sub b
+        xor 1
+        ld e,a
+        jr inp5
+inp3:   EQU $
+        call rdkeys
+        and 15
+        ld e,a
+        ld a,(rawold)
+        ld d,a
+        ld a,e
+        ld (rawold),a
+        ld hl,dirtab
+        call addhl
+        ld a,(hl)
+        cp 255
+        jr z,inp6
+        bit 7,a                 ; a lone direction must be held for two ticks,
+        jr z,inp4               ; so rolling onto a diagonal is not misread
+        ld c,a
+        ld a,d
+        cp e
+        ld a,c
+        jr nz,inp6
+inp4:   and 7
+        ld e,a
+inp5:   ld a,e
+        ld (qwant),a
+        ld a,5
+        ld (qwttl),a
+        ret
+inp6:   ld hl,qwttl             ; remember a tap for a moment
+        ld a,(hl)
+        or a
+        jr z,inp7
+        dec (hl)
+        ret
+inp7:   ld a,255
+        ld (qwant),a
+        ret
+;            -   U   D   -   L   UL  DL  -   R   UR  DR
+dirtab: defb 255,&80,&83,255,&81,1,  3,  255,&82,0,  2,  255,255,255,255,255
+
+; ======================================================================
+;  Score and panel
+; ======================================================================
+; add BC (packed BCD) to the score
+addsc:  push hl
+        push de
+        ld a,(demo)
+        or a
+        jr nz,addsc9
+        ld hl,score+2
+        ld a,(hl)
+        add a,c
+        daa
+        ld (hl),a
+        dec hl
+        ld a,(hl)
+        adc a,b
+        daa
+        ld (hl),a
+        dec hl
+        ld a,(hl)
+        adc a,0
+        daa
+        ld (hl),a
+        ld a,2
+        ld (huddirt),a
+        ld hl,score             ; extra life at 8000 and every 14000 more
+        ld a,(nextlf)
+        cp (hl)
+        jr c,addsc5
+        jr nz,addsc9
+        inc hl
+        ld a,(nextlf+1)
+        cp (hl)
+        jr c,addsc5
+        jr nz,addsc9
+addsc5: ld hl,nextlf+1
+        ld a,(hl)
+        add a,&40
+        daa
+        ld (hl),a
+        dec hl
+        ld a,(hl)
+        adc a,&01
+        daa
+        ld (hl),a
+        ld a,(lives)
+        cp 9
+        jr nc,addsc9
+        inc a
+        ld (lives),a
+        ld hl,fx_life
+        call fxq
+addsc9: pop de
+        pop hl
+        ret
+
+hudupd: dec a
+        ld (huddirt),a
+        ld a,8
+        call setink
+        ld a,(attract)
+        or a
+        jr z,hudu0
+        ld a,(huddirt)          ; demonstration: credits instead of a score
+        ld (crcnt),a
+        ld de,&8000+10*128+2
+        jp crshow
+hudu0:  ld de,&8000+10*128+2
+        ld a,(curpl)
+        or a
+        jr z,hudu1
+        ld de,&8000+10*128+102
+hudu1:  ld hl,score
+        ld b,3
+        call pbcd
+        call hsbest
+; spare lives, up to four
+        ld a,(lives)
+        ld c,a
+        ld b,4
+        ld de,&8000+74*128+1
+hudl1:  push bc
+        push de
+        ld a,c
+        cp 2
+        ld hl,spreven+7*128
+        jr nc,hudl2
+        ld hl,blank
+hudl2:  ld b,16
+hudl3:  push bc
+        ld bc,8
+        ldir
+        ld a,l                  ; blank is only 8 bytes: stay on it
+        cp (blank+8)\256
+        jr nz,hudl4
+        ld a,h
+        cp (blank+8)/256
+        jr nz,hudl4
+        ld hl,blank
+hudl4:  ld a,e
+        add a,120
+        ld e,a
+        jr nc,hudl5
+        inc d
+hudl5:  pop bc
+        djnz hudl3
+        pop de
+        ld hl,17*128
+        add hl,de
+        ex de,hl
+        pop bc
+        ld a,c
+        or a
+        jr z,hudl6
+        dec c
+hudl6:  djnz hudl1
+        ret
+blank:  defs 8
+
+hudtxt: defb 26,2,7
+        defm "CHANGE TO"
+        defb 0
+        defb 26,98,11
+        defm "LEVEL"
+        defb 0
+        defb 36,98,14
+        defm "ROUND"
+        defb 0,255
+hudt1:  defb 0,2,14
+        defm "PLAYER"
+        defb 0
+        defb 0,28,9
+        defm "1"
+        defb 0,255
+hudt1b: defb 0,2,12
+        defm "PLAYER 1"
+        defb 0,255
+hudt2:  defb 0,96,14
+        defm "PLAYER"
+        defb 0
+        defb 0,122,9
+        defm "2"
+        defb 0,255
+hudt2b: defb 0,96,12
+        defm "PLAYER 2"
+        defb 0,255
+hudhi:  defb 0,108,14
+        defm "HIGH"
+        defb 0,255
+huddem: defb 0,2,14
+        defm "DEMO"
+        defb 0,255
+
+; the fixed parts of the game screen
+hud:    ld hl,hudtxt
+        call texts
+        ld a,8
+        call setink
+        ld de,&8000+26*128+120
+        ld a,(level)
+        call pnum
+        ld de,&8000+36*128+120
+        ld a,(round)
+        call pnum
+        ld a,(attract)
+        or a
+        ld hl,huddem
+        jr nz,hud1
+        ld a,(nplay)
+        dec a
+        jr nz,hud2
+        ld hl,hudt1
+hud1:   call texts
+        ld hl,hudhi
+        call texts
+        ld a,8
+        call setink
+        ld hl,hitab+3
+        ld de,&8000+10*128+102
+        jr hud5
+; two players: both names, the one whose turn it is brighter
+hud2:   ld a,(curpl)
+        or a
+        jr nz,hud3
+        ld hl,hudt1
+        call texts
+        ld hl,hudt2b
+        call texts
+        ld de,&8000+10*128+102
+        jr hud4
+hud3:   ld hl,hudt1b
+        call texts
+        ld hl,hudt2
+        call texts
+        ld de,&8000+10*128+2
+hud4:   ld a,12
+        call setink
+        ld hl,pother+score-pstate
+hud5:   ld b,3
+        call pbcd
+        ld a,(topc+2)           ; the target cube
+        ld de,&8000+36*128+6
+        jp cube
+
+gamescr: call cls
+        call hud
+        jp drawpyr
+
+; ======================================================================
+;  Title pages
+; ======================================================================
+title:  ld sp,STACK
+        call titinit
+titleA: call newscr
+titleB: ld hl,tpage1
+        call both
+        call titpal
+        ld a,0
+        call waitp
+        ld hl,pageno            ; not the main page any more
+        inc (hl)
+        call howto
+        call demogame
+        call newscr
+        ld hl,tpage2
+        call both
+        call titpal
+        ld a,1
+        call waitp
+        call newscr
+        ld hl,tpage3
+        call both
+        call titpal
+        ld a,2
+        call waitp
+        jr titleA
+titinit: call sndinit
+        xor a
+        ld (curpl),a
+        ld (attract),a
+        inc a
+        ld (demo),a
+        ld a,255                ; keys still held from the game do not count
+        ld (startold),a
+        ld (coinold),a
+        ret
+
+titpal: xor a
+        call loadrnd            ; round 1 colours for the discs
+        ld a,titleblue
+        ld bc,&00f8
+        out (c),a
+        ret
+
+tpage1: ld de,&8000+16*128+17
+        ld hl,art_logo
+        call blit
+        ld hl,ttxt1
+        jp texts
+ttxt1:  defb 70,30,11
+        defm "FOR THE SAM COUPE"
+        defb 0
+        defb 82,14,11
+        defm "2026 BY LIGHTNING STUDIOS"
+        defb 0
+        defb 104,10,8
+        defm "ORIGINAL ARCADE GAME ^ 1982"
+        defb 0
+        defb 116,26,8
+        defm "D. GOTTLIEB AND CO."
+        defb 0
+        defb 130,8,8
+        defb A_COIN+1
+        defm " INSERT COIN  1 COIN 1 PLAY"
+        defb 0
+        defb 141,10,15
+        defb A_ONE+1
+        defm " ONE PLAYER  "
+        defb A_TWO+1
+        defm " TWO PLAYERS"
+        defb 0
+        defb 184,34,14
+        defm "K REDEFINE KEYS"
+        defb 0,255
+
+tpage2: ld hl,ttxt2
+        call texts
+        ld ix,tspr2
+        jp tsprs
+tspr2:  defb 12,40,23, 30,40,21, 20,58,25, 12,76,43, 30,76,51, 20,100,16, 255
+
+; sprites at (x,y) onto the current screen; x even
+tsprs:  ld a,(ix+0)
+        cp 255
+        jr nz,tsp1
+        ld a,(workix)           ; they are there to stay: forget what was
+        ld hl,nsaved            ; under the last one
+        call addhl
+        ld (hl),0
+        ret
+tsp1:   EQU $
+        ld b,a
+        ld a,(ix+1)
+        add a,32
+        ld c,a
+        ld a,(ix+2)
+        ld d,0
+        push ix
+        call addspr
+        call drspr
+        xor a
+        ld (ndraw),a
+        pop ix
+        ld de,3
+        add ix,de
+        jr tsprs
+
+tpage3: call hspage
+        ld hl,ttxt3
+        jp texts
+tp3t:   ld hl,hitab
+        ld b,8
+        ld d,44
+tp3a:   push bc
+        push de
+        call tp3r
+        pop de
+        ld a,d
+        add a,14
+        ld d,a
+        pop bc
+        djnz tp3a
+        ret
+; one line of it: HL=entry D=y B=8 for the best, 1 for the last
+tp3r:   EQU $
+        ld a,9
+        sub b
+        push af
+        ld a,b
+        cp 8
+        ld a,2
+        jr z,tp3b
+        ld a,14
+tp3b:   call setink
+        ld e,34
+        call yx
+        pop af
+        add a,48
+        call pchar
+        ld a,e
+        add a,8
+        ld e,a
+        ld b,3
+tp3c:   ld a,(hl)
+        inc hl
+        call pchar
+        djnz tp3c
+        ld a,e
+        add a,12
+        ld e,a
+        ld b,3
+        jp pbcd
+; hold a title page for a while with the player riding a disc across it.
+; fire starts a game.
+waitp:  ld (pageno),a
+        ld b,250
+        xor a
+        ld (tx),a
+        ld (discl),a
+        ld (discr),a
+wtp1:   push bc
+        xor a
+        ld (ndraw),a
+        call unspr
+        ld a,(tx)
+        add a,2
+        cp 240
+        jr c,wtp2
+        xor a
+wtp2:   ld (tx),a
+        ld b,a
+        ld c,180+16
+        ld a,(anim)
+        inc a
+        ld (anim),a
+        rrca
+        rrca
+        and 3
+        add a,58
+        ld d,0
+        ld e,a
+        ld a,(pageno)
+        or a
+        ld a,e
+        jr nz,wtp2a
+        push bc
+        call addspr
+        pop bc
+        ld a,c
+        sub 14
+        ld c,a
+        ld a,4
+        ld d,0
+        call addspr
+wtp2a:  call crupd
+        call drspr
+        call flip
+        call rnd
+        pop bc
+        call tkeys
+        djnz wtp1
+        ret
+
+; any other key: back to the main page, unless this is it
+anyk:   ld a,(pageno)
+        ld hl,keyhit
+        and (hl)
+        ld (hl),0
+        ret z
+        jp anyk2
+
+; coins and start buttons, on every page between games.  Keeps BC
+tkeys:  push bc
+        ld a,(coindue)          ; the panel shows the credit, now the sound
+        or a
+        jr z,tky1
+        ld a,(crcnt)
+        or a
+        jr nz,tky1
+        ld (coindue),a
+        call coinsnd
+tky1:   call coinkey
+        jr z,tky2
+        ld a,1
+        ld (coindue),a
+tky2:   ld c,0                  ; bit 0 one player, 1 two players, 2 K
+        ld a,A_ONE
+        call act
+        jr z,tky2a
+        set 0,c
+tky2a:  ld a,A_TWO
+        call act
+        jr z,tky2b
+        set 1,c
+tky2b:  ld a,K_K
+        call keyp
+        jr z,tky2c
+        set 2,c
+tky2c:  ld hl,startold
+        ld a,(hl)
+        ld (hl),c
+        cpl
+        and c
+        pop bc
+        jp z,anyk
+        ld hl,credits
+        rra
+        jr nc,tky3
+        ld a,(hl)
+        or a
+        jr z,tkynone
+        dec (hl)
+        jp newgame
+tky3:   rra
+        jp nc,redef
+        ld a,(hl)
+        cp 2
+        jr c,tky4
+        sub 2
+        ld (hl),a
+        jp newgame2
+tky4:   or a
+        ld hl,msgone            ; two players need two credits
+        jr nz,tkymsg
+tkynone: ld hl,msgcoin
+tkymsg: ld (crmsg),hl
+        ld a,2
+        ld (crcnt),a
+        ret
+; a coin just gone in?  NZ = yes, and it is counted
+coinkey: push hl
+        push bc
+        ld a,A_COIN
+        call act
+        ld c,0
+        jr z,cnk2
+        dec c
+cnk2:   ld hl,coinold
+        ld a,(hl)
+        ld (hl),c
+        cpl
+        and c
+        jr z,cnk1
+        ld hl,credits
+        ld a,(hl)
+        cp 99
+        jr nc,cnk0
+        inc (hl)
+cnk0:   ld hl,0
+        ld (crmsg),hl
+        ld a,2
+        ld (crcnt),a
+        ld (huddirt),a
+        or a
+cnk1:   pop bc
+        pop hl
+        ret
+
+; credits, top right of the title page; and a message at the bottom if there is one
+crupd:  ld hl,crcnt
+        ld a,(hl)
+        or a
+        ret z
+        dec (hl)
+        ld a,(pageno)           ; the credits are only on the first page
+        or a
+        ld de,&8000+4*128+88
+        call z,crshow
+        ld hl,(crmsg)
+        ld a,h
+        or l
+        ret z
+crup1:  ld de,&8000+184*128+2
+        ld a,15
+        jp ptext
+; the same on the instructions, which show no credits: just the message, and
+; a coin wipes it off
+crmsgs: ld hl,crcnt
+        ld a,(hl)
+        or a
+        ret z
+        dec (hl)
+        ld hl,(crmsg)
+        ld a,h
+        or l
+        jr nz,crup1
+        ld hl,msgwipe
+        jr crup1
+crshow: ld hl,crtxt
+        ld a,11
+        call ptext
+        ld a,8
+        call setink
+        ld a,(credits)
+        call pnum
+        ld a,32
+        jp pchar
+crtxt:  defm "CREDITS "
+        defb 0
+msgone: defm "PUSH ONE PLAYER START ONLY     "
+        defb 0
+msgcoin: defm "INSERT A COIN FIRST: KEY "
+        defb A_COIN+1
+        defm "     "
+        defb 0
+
+; ---------------------------------------------------------------- how to play
+; the arcade's own instructions: he hops down the page, each paragraph
+; appearing as he reaches it, until something lands on his head
+howto:  call newscr
+        ld hl,howhead
+        call both
+        call titpal
+        ld hl,howtab
+        ld (demoptr),hl
+        xor a
+        ld (itcnt),a
+        ld a,40
+        ld (demox),a
+        ld a,5
+hwt1:   push af
+        ld hl,(demoptr)
+        ld a,(hl)
+        inc hl
+        ld (demoy),a            ; where he lands
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        ld (demoptr),hl
+        push de
+        ld b,12                 ; a hop: down 30, right 6
+hwt2:   push bc
+        ld a,b
+        dec a
+        ld hl,howarc
+        call addhl
+        ld a,(demoy)
+        add a,(hl)
+        ld c,a
+        ld a,b
+        srl a
+        ld b,a
+        ld a,(demox)
+        sub b
+        ld b,a
+        ld a,5                  ; facing down right, in the air
+        call howfr
+        pop bc
+        djnz hwt2
+        ld hl,fx_hop            ; heard as he lands
+        call fxq
+        pop hl
+        ld (itext),hl
+        ld a,2
+        ld (itcnt),a
+        ld b,60
+        call howstand
+        ld a,(demox)
+        add a,6
+        ld (demox),a
+        pop af
+        dec a
+        jr nz,hwt1
+        ld a,(demox)
+        sub 6
+        ld (demox),a
+        ld c,0                  ; here comes the ball
+        ld d,1
+hwt3:   push bc
+        push de
+        ld a,(demox)
+        ld b,a
+        ld d,0
+        ld a,23
+        call addspr
+        ld b,1
+        call howstand
+        pop de
+        pop bc
+        inc d
+        ld a,c
+        add a,d
+        ld c,a
+        ld a,(demoy)
+        sub 10
+        cp c
+        jr nc,hwt3
+        ld a,KNOCK
+        call speak
+        ld b,8
+        call howbub
+        ld a,41                 ; 0.65 s, then he starts again
+        call swearq
+        ld a,255
+        call z,swearq
+        ld b,30
+howbub: push bc                 ; !@#?@!
+        ld a,(demox)
+        sub 18
+        ld b,a
+        ld a,(demoy)
+        sub 29
+        ld c,a
+        call bubble
+        ld b,1
+        call howstand
+        pop bc
+        djnz howbub
+        ret
+; he stands there for B frames
+howstand: push bc
+        ld a,(demox)
+        ld b,a
+        ld a,(demoy)
+        ld c,a
+        ld a,4
+        call howfr
+        pop bc
+        djnz howstand
+        ret
+; one frame of the page, with him as sprite A at B,C
+howfr:  ld d,0
+        call addspr
+        call unspr
+        ld hl,itcnt
+        ld a,(hl)
+        or a
+        jr z,hwf1
+        dec (hl)
+        ld hl,(itext)
+        call texts
+hwf1:   call crmsgs
+        call drspr
+        call flip
+        xor a
+        ld (ndraw),a
+        jp tkeys
+howhead: ld hl,howht
+        jp texts
+;       height above the landing place, last tick first
+howarc: defb 0,-7,-13,-19,-24,-28,-31,-34,-36,-36,-36,-34
+howtab: defb 32+24
+        defw howt1
+        defb 32+56
+        defw howt2
+        defb 32+96
+        defw howt3
+        defb 32+128
+        defw howt4
+        defb 32+160
+        defw howt5
+howht:  defb 4,42,2
+        defm "HOW TO PLAY"
+        defb 0,255
+; ---------------------------------------------------------------- the game playing itself
+; always the same: the random numbers start from a fixed seed and his moves
+; are written down
+demogame: xor a
+        call loadrnd1
+        ld hl,hop0              ; the arcade slows things down for this
+        ld (slowhop),hl
+        ld hl,hop1
+        ld (fasthop),hl
+        ld a,1
+        ld (attract),a
+        ld (nplay),a
+        dec a
+        ld (fireup),a
+        ld (rndix),a
+        inc a
+        ld (level),a
+        ld (round),a
+        ld hl,DEMOSEED
+        ld (seed),hl
+        ld hl,demomoves
+        ld (demoptr),hl
+        ld a,(hl)
+        and &f8
+        ld (democt),a
+        call setround
+dmg1:   call tkeys
+        ld a,255
+        ld (qwant),a
+        call gametick
+        ld hl,(demoptr)         ; end of the moves
+        ld a,(hl)
+        inc a
+        jr z,dmg3
+        ld a,(dead)
+        or a
+        jr z,dmg1
+        dec a
+        jr nz,dmg3
+        ld b,1                  ; caught: the same to you
+        call dmg2
+        call knockq
+        ld b,7
+        call dmg2
+        ld a,255
+        call swearq
+        ld b,30
+        call dmg2
+dmg3:   xor a
+        ld (attract),a
+        ret
+dmg2:   push bc
+        call drawobs
+        call bubbleq
+        call render
+        call tkeys
+        pop bc
+        djnz dmg2
+        ret
+; next move: top five bits = ticks to wait first, low three = direction
+demokey: ld hl,democt
+        ld a,(hl)
+        or a
+        jr z,dmk1
+        sub 8
+        ld (hl),a
+        ret
+dmk1:   ld hl,(demoptr)
+        ld a,(hl)
+        cp 255
+        ret z
+        and 7
+        ld (qwant),a
+        inc hl
+        ld (demoptr),hl
+        ld a,(hl)
+        and &f8
+        ld (democt),a
+        ret
+        include "demo.inc"
+
+; ======================================================================
+;  Game
+; ======================================================================
+newgame2: ld a,2
+        jr ngm1
+newgame: ld a,1
+ngm1:   ld sp,STACK
+        ld (nplay),a
+        ld hl,&ffff             ; nobody has a new high score
+        ld (hsrow),hl
+        xor a
+        ld (fireup),a
+        ld (demo),a
+        ld (attract),a
+        ld (curpl),a
+        ld hl,pstate
+        ld de,pstate+1
+        ld bc,PSIZE-1
+        ld (hl),a
+        ldir
+        ld hl,&8000             ; BCD 00 80 (00)
+        ld (nextlf),hl
+        ld a,3
+        ld (lives),a
+        ld a,1
+        ld (level),a
+        ld (round),a
+        ld (fresh),a
+        ld (sayturn),a
+        ld hl,&1000             ; round bonus, BCD
+        ld (bonus),hl
+        ld hl,pstate            ; the second player starts the same way
+        ld de,pother
+        ld bc,PSIZE
+        ldir
+        ld a,(nplay)
+        dec a
+        jr nz,nextrnd
+        ld (pother+lives-pstate),a
+
+nextrnd: ld a,(rndix)
+        call loadrnd1
+        ld a,(round)
+        dec a
+        call z,levelscr         ; every fourth round opens a new level
+        ld hl,(level)           ; and round
+        ld de,&0101
+        or a
+        sbc hl,de
+        ld a,0
+        jr nz,nxr0
+        inc a
+nxr0:   ld (newgam),a
+        xor a
+        ld (fresh),a
+        call playrnd
+; round complete
+rnddone: ld hl,(bonus)
+        ld a,h
+        cp &50
+        jr nc,nxr1
+        ld a,l
+        add a,&50
+        daa
+        ld l,a
+        ld a,h
+        adc a,2
+        daa
+        ld h,a
+        ld (bonus),hl
+nxr1:   ld a,(rndix)
+        inc a
+        cp numrounds
+        jr c,nxr2
+        ld a,numrounds-12       ; the arcade goes round the last twelve
+nxr2:   ld (rndix),a
+        ld hl,round
+        inc (hl)
+        ld a,(hl)
+        cp 5
+        jr c,nextrnd
+        ld (hl),1
+        dec hl
+        ld a,(hl)
+        cp 9                    ; and stays on level nine
+        jr nc,nextrnd
+        inc (hl)
+        jr nextrnd
+
+; is the other player still in the game?  NZ = yes
+othergo: ld a,(nplay)
+        dec a
+        ret z
+        ld a,(pother+lives-pstate)
+        or a
+        ret
+
+; hand over to the other player, who carries on where he left off
+turnover: ld sp,STACK
+        ld hl,pstate
+        ld de,pother
+        ld b,PSIZE
+tno1:   ld a,(de)
+        ld c,(hl)
+        ld (hl),a
+        ld a,c
+        ld (de),a
+        inc hl
+        inc de
+        djnz tno1
+        ld hl,curpl
+        ld a,(hl)
+        xor 1
+        ld (hl),a
+        ld a,1
+        ld (sayturn),a
+        ld a,(fresh)
+        or a
+        jp nz,nextrnd
+        ld hl,rnddone
+        push hl                 ; as if playrnd had been called
+        ld a,(rndix)
+        call loadrnd1
+        call showrnd
+        jp comeback
+
+; load round A: palette, cube colours, discs, enemies
+loadrnd: call loadrnd1
+        ld hl,palram
+        jp setpal
+; the same, but the colours wait until the new picture is ready
+loadrnd1: push af
+        ld hl,rndcol            ; its colours: palette, first and last top
+        call addhl
+        ld b,(hl)
+        ld a,b
+        rrca
+        rrca
+        rrca
+        rrca
+        and 7
+        ld c,a
+        add a,a
+        add a,a
+        add a,c
+        ld hl,rndpal
+        call addhl
+        push bc
+        ld de,palram+1
+        ld bc,5
+        ldir
+        pop bc
+        ld a,b
+        rrca
+        rrca
+        and 3
+        add a,2
+        ld c,a                  ; C = first, B = last; the three are 2, 4
+        ld a,b                  ; and 5, so the other one is 11 less these
+        and 3
+        add a,2
+        ld b,a
+        ld hl,topc
+        ld a,c
+        call ldr1
+        ld a,11
+        sub c
+        sub b
+        call ldr1
+        ld a,b
+        call ldr1
+        pop af
+        cp numrows              ; from here on they differ only in colour
+        jr c,ldr2
+        ld a,numrows-1
+ldr2:   add a,a
+        add a,a
+        add a,a
+        ld hl,rndtab
+        call addhl
+        ld a,(hl)
+        inc hl
+        ld (discl0),a
+        ld a,(hl)
+        inc hl
+        ld (discr0),a
+        ld a,(hl)               ; speeds: slow, fast
+        inc hl
+        push af
+        rrca
+        rrca
+        rrca
+        rrca
+        call hoptabp
+        ld (slowhop),de
+        pop af
+        call hoptabp
+        ld (fasthop),de
+        ld a,(hl)               ; the list of enemies
+        inc hl
+        push hl
+        add a,a
+        ld hl,seqtab
+        call addhl
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        ld (foelist),de
+        pop hl
+        ld a,(hl)
+        inc hl
+        ld (spbase),a
+        ld a,(hl)
+        inc hl
+        ld c,a
+        and 15
+        ld (spshift),a
+        ld a,c
+        rrca
+        rrca
+        rrca
+        rrca
+        and 15
+        ld (grnleft0),a
+        ld a,(hl)
+        inc hl
+        ld (frzt),a
+        ld a,(hl)               ; what jumping on a cube does
+        ld c,a
+        add a,a
+        add a,c
+        add a,a
+        ld hl,rules
+        call addhl
+        ld de,nextc
+        ld bc,6
+        ldir
+        ld hl,fixpal+7
+        ld de,palram+7
+        ld bc,9
+        ldir
+        xor a
+        ld (palram),a
+        ret
+
+; A (low 4 bits) -> DE = hop table for that speed
+hoptabp: and 15
+        push hl
+        add a,a
+        ld hl,hoptabs
+        call addhl
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        pop hl
+        ret
+
+; colour A in both halves of a byte -> (HL)+
+ldr1:   ld d,a
+        rlca
+        rlca
+        rlca
+        rlca
+        or d
+        ld (hl),a
+        inc hl
+        ret
+
+; ---------------------------------------------------------------- level introduction
+levelscr: xor a                   ; no score panel on this screen
+        ld (huddirt),a
+        ld hl,cubes             ; four cubes only
+        ld de,cubes+1
+        ld bc,27
+        ld (hl),255
+        ldir
+        xor a
+        ld (cubes),a
+        ld (cubes+1),a
+        ld (cubes+2),a
+        ld (cubes+4),a
+        ld (discl),a
+        ld (discr),a
+        ld a,1
+        ld (demo),a
+        ld hl,lvdraw
+        call present
+        ld a,(level)            ; each level has its own tune and steps
+        cp 10
+        jr c,lvs0
+        ld a,10
+lvs0:   dec a
+        add a,a
+        add a,a
+        ld hl,levtab
+        call addhl
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        ld c,(hl)
+        inc hl
+        ld b,(hl)
+        ld (lvmov),bc
+        ex de,hl
+        call music
+        ld a,255
+        ld (qwant),a
+        call clrobj
+        call putq
+        xor a
+        ld (lvdon),a
+        ld hl,lvflash           ; the number flashes three times
+lvs1:   ld (lvptr),hl
+        ld b,(hl)
+        call lvrun
+        ld hl,lvdon
+        ld a,(hl)
+        xor 1
+        ld (hl),a
+        ld hl,lvdig
+        jr nz,lvs1a
+        ld hl,lvblank
+lvs1a:  call both
+        ld hl,(lvptr)
+        inc hl
+        ld a,(hl)
+        or a
+        jr nz,lvs1
+        ld hl,(lvmov)
+        ld (lvptr),hl
+lvs2:   ld hl,(lvptr)
+        ld a,(hl)
+        inc hl
+        ld (lvptr),hl
+        cp 255
+        jr z,lvs3
+        ld (qwant),a
+        ld a,1
+        ld (qwttl),a
+        ld hl,(fasthop)
+        ld a,(hl)
+        inc a
+        ld b,a
+        call lvrun
+        call musoff             ; his first landing cuts the tune short
+        ld b,2
+        call lvrun
+        jr lvs2
+lvs3:   ld b,1                  ; let him land, and colour that last cube
+        call lvrun
+        ld a,(objs+oST)
+        or a
+        jr nz,lvs3
+        ld b,1                  ; drawing the pyramid takes a while
+        call lvrun
+        xor a
+        ld (demo),a
+        ret
+lvflash: defb 10,8,8,8,7,0
+lvdon:  defb 0
+lvmov:  defw 0
+levtab: defw tn_lev1,lvm1,tn_lev2,lvm2,tn_lev3,lvm3,tn_over,lvm4,tn_lev3,lvm4
+        defw tn_over,lvm4,tn_lev2,lvm4,tn_lev1,lvm4,tn_lev3,lvm4,tn_over,lvm4
+lvm1:   defb 2,1,3,0,255        ; 0 up-right 1 up-left 2 down-right 3 down-left
+lvm2:   defb 2,3,1,2,0,3,255
+lvm3:   defb 2,3,1,0,3,2,0,255
+lvm4:   defb 3,2,1,0,3,2,1,0,3,255
+
+lvrun:  push bc
+        call qmove
+        call drawobs
+        call render
+        call rdkeys
+        pop bc
+        bit 4,a
+        jr nz,lvskip
+        ld a,1
+        ld (fireup),a
+        jr lvr1
+lvskip: ld a,(fireup)
+        or a
+        jr z,lvr1
+        xor a                   ; fire skips the introduction
+        ld (fireup),a
+        ld (demo),a
+        pop hl
+        ret
+lvr1:   djnz lvrun
+        ret
+
+lvdraw: call cls
+        call drawpyr
+        ld a,(nplay)
+        dec a
+        jr z,lvd0
+        call plname
+        ld de,&8000+98*128+44
+        ld a,13
+        call ptext
+lvd0:   ld hl,art_lev
+        ld de,&8000+108*128+15
+        call blit
+        ld hl,&b800             ; the green ring
+        ld de,&8000+160*128+56
+        jp blit
+; the level number in the ring, and nothing there
+lvblank: ld de,&8000+168*128+60
+        ld bc,&1008
+        jp stripn
+lvdig:  ld a,(level)
+        cp 10
+        jr nc,lvd1
+        dec a
+        ld l,a
+        ld h,0
+        add hl,hl
+        ld de,digtab
+        add hl,de
+        ld a,(hl)
+        inc hl
+        ld h,(hl)
+        ld l,a
+        ld de,&8000+168*128+60
+        jp blit
+lvd1:   push af
+        ld a,8
+        call setink
+        ld de,&8000+172*128+60
+        pop af
+        jp pnum
+digtab: defw art_dig1,art_dig2,art_dig3,art_dig4,art_dig5,art_dig6,art_dig7,art_dig8,art_dig9
+
+; ---------------------------------------------------------------- play one round
+playrnd: call setround
+        ld a,(newgam)           ; a new game: the pyramid stands empty for a
+        or a                    ; second, then he takes one of his lives
+        jr z,plr2
+        ld hl,lives
+        inc (hl)
+        ld b,20
+plr1:   push bc
+        xor a
+        ld (ndraw),a
+        call render
+        pop bc
+        djnz plr1
+        ld (newgam),a
+        ld hl,lives
+        dec (hl)
+        ld a,2
+        ld (huddirt),a
+plr2:   xor a
+        ld (newgam),a
+        call musoff
+
+tick:   ld a,A_QUIT
+        call act
+        jp nz,quit
+        ld a,A_PAUSE
+        call act
+        call nz,pause
+        call input
+        call gametick
+        ld a,(won)
+        or a
+        jp nz,winner
+        ld a,(dead)
+        or a
+        jr z,tick
+        dec a
+        jp z,caught
+        jp fallen
+
+gametick: call qmove
+        ld a,(freeze)
+        or a
+        jr z,tick1
+        dec a
+        ld (freeze),a
+        call z,musoff           ; (a very short freeze: no ending)
+        cp GRNLAST
+        call z,greenend
+        jr tick2
+GRNLAST: equ 41                 ; ticks to go when the ending starts
+tick1:  call foesmove
+        call spawn
+tick2:  call collide
+        call drawobs
+        jp render
+
+; everything as it is at the start of a round
+setround: ld hl,cubes
+        ld de,cubes+1
+        ld bc,27
+        ld (hl),0
+        ldir
+        ld de,(discl0)          ; and discr0
+        ld (discl),de
+        ld a,(grnleft0)
+        ld (grnleft),a
+        xor a
+        ld (foeseq),a
+        ld a,31
+        ld (spawnc),a
+; draw the pyramid and put the player on top
+showrnd: xor a
+        ld (won),a
+        ld (dead),a
+        ld (undcnt),a
+        ld (lure),a
+        ld (freeze),a
+        ld (ndraw),a
+        ld a,255
+        ld (qwant),a
+        ld hl,gamescr
+        call present
+        ld a,2
+        ld (huddirt),a
+        call clrobj
+        call putq
+        ld a,(nplay)
+        dec a
+        jr z,shr1
+        ld a,(sayturn)
+        or a
+        jr z,shr1
+        ld hl,banner
+        call both
+shr1:   ld hl,palram
+        call setpal
+        ld a,(sayturn)
+        ld b,a
+        xor a
+        ld (sayturn),a
+        ld a,(nplay)
+        dec a
+        and b
+        ret z
+        ld b,75                 ; "player two"
+shr2:   call waitfr
+        djnz shr2
+        ld hl,gamescr           ; tidy the hidden screen, show it, and then
+        call hidden             ; tidy the other one
+        call flip
+        ld hl,gamescr
+        call hidden
+        ld a,2
+        ld (huddirt),a
+        ret
+hidden: jp (hl)
+
+; a strip across the pyramid with the player's name in it
+banner: ld de,&8000+82*128+40
+        call strip
+        call plname
+        ld de,&8000+83*128+44
+        ld a,13
+ptext:  call setink             ; string HL at DE in colour A
+ptx1:   ld a,(hl)
+        inc hl
+        or a
+        ret z
+        call pchar
+        jr ptx1
+plname: ld hl,name1
+        ld a,(curpl)
+        or a
+        ret z
+        ld hl,name2
+        ret
+name1:  defm "PLAYER ONE"
+        defb 0
+name2:  defm "PLAYER TWO"
+        defb 0
+; black out 48 bytes by 10 lines at DE
+strip:  ld bc,&0a30
+stripn: EQU $                   ; B lines of C bytes
+stp1:   push bc
+        ld h,d
+        ld l,e
+        ld b,c
+stp2:   ld (hl),0
+        inc l
+        djnz stp2
+        ld hl,128
+        add hl,de
+        ex de,hl
+        pop bc
+        djnz stp1
+        ret
+
+pause:  ld hl,(chans+4)         ; no green ball tune while waiting
+        push hl
+        call musoff
+        call pskeyup
+pau1:   call waitfr
+        ld a,A_PAUSE
+        call act
+        jr z,pau1
+        pop hl
+        call grn2
+pskeyup: call waitfr
+        ld a,A_PAUSE
+        call act
+        jr nz,pskeyup
+        ld a,(frames)
+        ld (lastfl),a
+        ret
+
+quit:   ld a,A_QUIT
+        call act
+        jr nz,quit
+        jp title
+
+winner: ld hl,tn_win
+        call music
+        ld b,24                 ; the three cube colours go round and round
+win1:   push bc
+        ld a,(topc+1)
+        call palix
+        ld c,(hl)
+        push hl
+        ld a,(topc)
+        call palix
+        ld b,(hl)
+        push hl
+        ld a,(topc+2)
+        call palix
+        ld a,(hl)
+        ld (hl),b               ; target takes the first colour, that takes
+        pop hl                  ; the middle one, and that the target's
+        ld (hl),c
+        pop hl
+        ld (hl),a
+        call drawobs
+        call render
+        ld hl,palram
+        call setpal
+        call drawobs
+        call render
+        pop bc
+        djnz win1
+        ld bc,(bonus)
+        call addsc
+        ld hl,bontxt
+        call both
+        ld b,37
+        call empties
+        ld hl,bonoff
+        call both
+        ld hl,bontab            ; then 50 for each disc left, right side first
+        ld (lvptr),hl
+        ld c,1
+        call win3
+        ld c,0
+win3:   ld b,0
+win4:   push bc
+        ld hl,discl
+        ld a,c
+        call addhl
+        ld a,(hl)
+        inc b
+win4a:  dec b
+        jr z,win5
+        rrca
+        jr win4a
+win5:   rrca
+        pop bc
+        push bc
+        jr nc,win6
+        ld a,b
+        or a
+        call undisc
+        ld bc,&0050
+        call addsc
+        ld hl,(lvptr)
+        ld e,(hl)
+        inc hl
+        ld d,(hl)
+        inc hl
+        ld (lvptr),hl
+        ex de,hl
+        call fxq
+        ld b,10
+        call empties
+win6:   pop bc
+        inc b
+        ld a,b
+        cp 7
+        jr nz,win4
+        ret
+; B ticks with nobody about
+empties: push bc
+        xor a
+        ld (ndraw),a
+        call render
+        pop bc
+        djnz empties
+        ret
+palix:  and 15
+        ld hl,palram
+        jp addhl
+bontxt: ld hl,bonust
+        call texts
+        ld a,8
+        call setink
+        ld hl,(bonus)
+        ld a,h
+        ld h,l
+        ld l,a
+        ld (bonbcd),hl
+        ld hl,bonbcd
+        ld b,2
+        ld de,&8000+59*128+106
+        jp pbcd
+bonust: defb 49,104,14
+        defm "BONUS"
+        defb 0,255
+bonoff: ld de,&8000+49*128+104
+        ld bc,&1318
+        jp stripn
+bonbcd: defw 0
+newgam: defb 0
+
+; draw list with just the player
+onlyq:  xor a
+        ld (ndraw),a
+        ld ix,objs
+        jp drawob
+
+; ---------------------------------------------------------------- losing a life
+caught: call bubbleq
+        call render
+        call knockq
+        ld b,12                 ; let the hit effect sound first
+cau6:   call waitfr
+        djnz cau6
+        call swear
+        ld b,10
+cau7:   call waitfr
+        djnz cau7
+        jr loselife
+
+; speech bubble over his head
+bubbleq: ld a,(objs+oX)
+        sub 18
+        ld b,a
+        ld a,(objs+oY)
+        sub 29
+        cp 32
+        jr nc,cau1
+        ld c,32
+        ld a,(objs+oROW)
+        or a
+        jr nz,cau2
+        ld b,138
+        jr cau2
+cau1:   ld c,a
+cau2:   ld a,b
+        cp 208
+        jr c,cau3
+        ld b,2
+        bit 7,a
+        jr z,cau3
+        cp 232
+        jr nc,cau3
+        ld b,206
+cau3:   EQU $
+; at B,C
+bubble: res 0,b                 ; bubble tiles exist at even x only
+        ld de,0
+cau4:   push de
+        push bc
+        ld a,e
+        add a,62
+        ld d,0
+        call addspr
+        pop bc
+        pop de
+        ld a,b
+        add a,16
+        ld b,a
+        inc e
+        ld a,e
+        cp 3
+        jr nz,cau5
+        ld a,b
+        sub 48
+        ld b,a
+        ld a,c
+        add a,16
+        ld c,a
+cau5:   ld a,e
+        cp 6
+        jr nz,cau4
+        ret
+
+fallen: ld a,2
+        call speak              ; the cabinet's knocker
+        ld b,40
+fal1:   call waitfr
+        djnz fal1
+        ld hl,0                 ; back to the top
+        ld (qlast),hl
+        ld a,31
+        ld (spawnc),a
+
+loselife: ld hl,lives
+        ld a,(cheat)            ; one fewer, or none with infinite lives
+        dec a
+        add a,(hl)
+        ld (hl),a
+        ld a,2
+        ld (huddirt),a
+        ld a,(frames)
+        ld (lastfl),a
+        ld a,(hl)
+        or a
+        jp z,gameover
+        call othergo
+        jp nz,turnover
+comeback: call clrobj
+        call putq
+        ld bc,(qlast)           ; carry on from the last cube
+        ld a,b
+        ld (objs+oROW),a
+        ld a,c
+        ld (objs+oCOL),a
+        ld ix,objs
+        call toplace
+        xor a
+        ld (dead),a
+        ld (freeze),a
+        ld (lure),a
+        ld a,255
+        ld (qwant),a
+        ld b,25
+los1:   push bc
+        call onlyq
+        call render
+        pop bc
+        djnz los1
+        jp tick
+
+; ---------------------------------------------------------------- high scores
+; the page itself
+hsform: ld a,(hsrank)
+        or a
+        ld hl,hstop
+        jr z,hsm1
+        ld hl,hshi
+hsm1:   push hl
+        ld d,&83                ; the heading, its red shadow first
+        ld e,(hl)
+        inc e
+        inc hl
+        ld c,&77
+        call hsbig
+        pop hl
+        ld d,&82
+        ld e,(hl)
+        inc hl
+        ld c,&22
+        call hsbig
+        call texts
+        ld a,(hsrank)
+        or a
+        jr nz,hsm3
+        ld de,53*256+36         ; underline SUPREME NOSER!
+        ld bc,56*256+7
+        call hsbarn
+        jr hsm4
+hsm3:   push af
+        ld a,8
+        call setink
+        pop af
+        push af
+        inc a
+        ld de,&8000+34*128+92
+        call pnum
+        pop bc
+        ld hl,hsrk2-27          ; the remark for this rank
+        ld de,27
+hsm5:   add hl,de
+        djnz hsm5
+        ld de,&8000+45*128+12
+        ld a,13
+        call ptext
+hsm4:   ld hl,hsgrid
+        call texts
+        ld a,13
+        call setink
+        ld c,27                 ; the letters
+hsm6:   ld a,c
+        call hspos
+        srl e
+        call yx
+        ld a,c
+        call hschr
+        call pchar
+        dec c
+        jp p,hsm6
+        ret
+
+; double height and width: string HL at DE in colour byte C, leaving the gaps
+hsbig:  ld a,(hl)
+        inc hl
+        or a
+        ret z
+        push hl
+        push de
+        sub 32
+        ld l,a
+        ld h,0
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        ld a,l
+        add a,font\256
+        ld l,a
+        ld a,h
+        adc a,font/256
+        ld h,a
+        ld b,8
+hsg1:   push bc
+        ld a,(hl)
+        inc hl
+        push hl
+        ld h,d
+        ld l,e
+        ld b,8
+hsg2:   rlca
+        jr nc,hsg3
+        ld (hl),c
+        set 7,l
+        ld (hl),c
+        res 7,l
+hsg3:   inc l
+        djnz hsg2
+        pop hl
+        inc d
+        pop bc
+        djnz hsg1
+        pop de
+        ld a,e
+        add a,8
+        ld e,a
+        pop hl
+        jr hsbig
+hstop: EQU $
+        defb 20
+        defm "YOU DID IT!"
+        defb 0
+        defb 26,24,13
+        defm "YOU HAVE USURPED ALL"
+        defb 0
+        defb 34,24,13
+        defm "OTHERS TO BECOME THE"
+        defb 0
+        defb 44,36,13
+        defm "SUPREME NOSER!"
+        defb 0
+        defb 58,12,13
+        defm "KINDLY ENTER YOUR INITIALS"
+        defb 0
+        defb 66,36,13
+        defm "FOR ALL TO SEE"
+        defb 0
+        defb 76,6,11
+        defm "JUMP KEYS SELECT, FIRE ENTERS"
+        defb 0
+        defb 255
+
+govtxt: defb 93,46,13
+        defm "GAME OVER"
+        defb 0,255
+
+hidef:  defm "SAM"
+        defb 0,&80,0
+        defm "BOB"
+        defb 0,&70,0
+        defm "ALN"
+        defb 0,&60,0
+        defm "BRU"
+        defb 0,&50,0
+        defm "UGG"
+        defb 0,&40,0
+        defm "WRG"
+        defb 0,&30,0
+        defm "SLK"
+        defb 0,&20,0
+        defm "CLY"
+        defb 0,&10,0
+
+; ======================================================================
+;  Objects
+; ======================================================================
+clrobj: ld hl,objs
+        ld de,objs+1
+        ld bc,NOBJ*OSIZE-1
+        ld (hl),0
+        ldir
+        ret
+
+putq:   ld ix,objs
+        ld (ix+oTYPE),T_Q
+        ld (ix+oST),S_IDLE
+        ld (ix+oROW),0
+        ld (ix+oCOL),0
+        ld (ix+oDIR),3
+        ld (ix+oFLAG),0
+; set pixel position from row/column
+toplace: ld b,(ix+oROW)
+        ld c,(ix+oCOL)
+        call gridxy
+        ld (ix+oX),e
+        ld (ix+oY),d
+        ret
+
+; B,C -> E=x D=y+32
+gridxy: ld a,b
+        add a,a
+        add a,b
+        add a,a
+        add a,a
+        add a,a
+        add a,7+32
+        ld d,a
+        ld a,c
+        add a,a
+        sub b
+        add a,a
+        add a,a
+        add a,a
+        add a,a
+        add a,120
+        ld e,a
+        ret
+
+; begin a hop in direction A
+hop:    ld (ix+oDIR),a
+        ld (ix+oST),S_HOP
+        ld (ix+oTICK),1
+        ld (ix+oFLAG),0
+        ld d,(ix+oX)
+        ld (ix+oX0),d
+        ld d,(ix+oY)
+        ld (ix+oY0),d
+        add a,a
+        ld hl,dirrc
+        call addhl
+        ld a,(ix+oROW)
+        add a,(hl)
+        ld (ix+oROW),a
+        inc hl
+        ld a,(ix+oCOL)
+        add a,(hl)
+        ld (ix+oCOL),a
+        ret
+;            UR     UL     DR    DL    R     L
+dirrc:  defb -1,0,  -1,-1, 1,1,  1,0,  0,1,  0,-1
+
+; is (row,col) of the object on the pyramid?  carry = yes
+onpyr:  ld a,(ix+oROW)
+        cp 7
+        ret nc
+        cp (ix+oCOL)            ; col > row, or col = -1
+        ccf
+        ret
+
+; advance a hop; Z when it has just finished
+hopstep: ld l,(ix+oHOP)          ; table: ticks, x, y up, y down
+        ld h,(ix+oHOP+1)        ; or for Ugg: ticks, x, y up, x, y sideways
+        ld c,(hl)               ; C = ticks
+        ld b,0
+        ld e,(ix+oTICK)         ; counts from 1, so skips the length byte
+        ld d,0
+        add hl,de
+        ld a,(ix+oDIR)
+        cp 4
+        jr c,hps1
+        add hl,bc
+        add hl,bc
+hps1:   bit 0,a
+        ld a,(hl)               ; horizontal distance
+        jr z,hps2
+        neg
+hps2:   add a,(ix+oX0)
+        ld (ix+oX),a
+        add hl,bc
+        ld a,(ix+oDIR)
+        cp 4
+        jr nc,hps3
+        cp 2
+        jr c,hps3
+        add hl,bc
+hps3:   ld a,(hl)
+        add a,(ix+oY0)
+        ld (ix+oY),a
+        ld a,(ix+oTICK)
+        inc (ix+oTICK)
+        cp c
+        ret
+
+; ---------------------------------------------------------------- player
+qmove:  ld ix,objs
+        ld a,(ix+oST)
+        cp S_HOP
+        jr z,qhop
+        cp S_FALL
+        jp z,qfall
+        cp S_RIDE
+        jp z,qride
+        ld a,(ix+oCNT)          ; a moment's rest between hops
+        or a
+        jr z,qmv0
+        dec (ix+oCNT)
+        ret
+qmv0:   ld a,(attract)
+        or a
+        call nz,demokey
+        ld a,(qwant)
+        cp 4
+        ret nc
+        ld hl,(fasthop)
+        ld (ix+oHOP),l
+        ld (ix+oHOP+1),h
+        ld d,(ix+oROW)          ; remember where we left from
+        ld e,(ix+oCOL)
+        ld (qfrom),de
+        call hop
+        ld a,255
+        ld (qwant),a
+        xor a
+        ld (qwttl),a
+        call onpyr
+        ret c
+        ld (ix+oFLAG),2         ; heading over the edge...
+        ld a,(ix+oDIR)
+        cp 2
+        ret nc
+        ld hl,discr             ; ...unless there is a disc there
+        ld c,1
+        or a
+        jr z,qmv1
+        dec hl
+        ld c,0
+qmv1:   ld a,(qfrom+1)
+        ld b,a
+        inc b
+        ld a,(hl)
+qmv2:   rra
+        djnz qmv2
+        ret nc
+        ld (ix+oFLAG),4
+        ld a,c
+        ld (dside),a
+        ret
+
+qhop:   call hopstep
+        ret nz
+        ld (ix+oST),S_IDLE
+        ld (ix+oCNT),QREST
+        bit 1,(ix+oFLAG)
+        jr nz,qoff
+        bit 2,(ix+oFLAG)
+        jp nz,qdisc
+        ld hl,fx_hop            ; heard as he lands
+        call fxq
+; landed on a cube
+qland:  ld b,(ix+oROW)
+        ld c,(ix+oCOL)
+        ld (qlast),bc           ; C is stored first, so this is col, row
+        call cubeix
+        ld hl,cubes
+        call addhl
+        ld a,(hl)
+        cp 255
+        ret z
+        push hl
+        ld c,a
+        ld hl,nextc
+        call addhl
+        ld a,(hl)
+        pop hl
+        cp c
+        ret z
+        ld (hl),a
+        ld e,c
+        ld bc,&0025             ; 25 for reaching the target colour
+        cp 2
+        jr z,qld1
+        dec a                   ; 15 for getting half way
+        or e
+        ret nz
+        ld bc,&0015
+qld1:   call addsc
+; all done?
+        ld a,(demo)
+        or a
+        ret nz
+        ld hl,cubes
+        ld b,28
+        ld a,2
+qld2:   cp (hl)
+        ret nz
+        inc hl
+        djnz qld2
+        ld a,1
+        ld (won),a
+        ret
+
+qoff:   ld (ix+oST),S_FALL
+        ld (ix+oVEL),4
+        ld hl,fx_fall
+        call fxq
+        ld a,(ix+oDIR)
+        cp 2
+        ret nc
+        set 0,(ix+oFLAG)        ; off the back: fall behind the cubes
+        ret
+
+qfall:  call fallob
+        ret nc
+        ld a,(ix+oCNT)          ; out of sight: let the whistle finish
+        inc a
+        ld (ix+oCNT),a
+        cp 30
+        ret c
+        ld a,2
+        ld (dead),a
+        ret
+
+; move a falling object; carry when it is off the bottom
+fallob: ld a,(ix+oVEL)
+        cp 10
+        jr nc,fob1
+        inc (ix+oVEL)
+fob1:   add a,(ix+oY)
+        jr c,fob2
+        cp 224
+        ccf
+        jr c,fob2
+        ld (ix+oY),a
+        ret
+fob2:   ld (ix+oY),224
+        scf
+        ret
+
+; ride a disc: it climbs parallel to the edge of the pyramid, 12 ticks to a
+; level, then carries on over the top cube, and he drops down onto it
+QREST:  equ 3                   ; ticks he rests between hops
+RIDETOP: equ 24                 ; y+32 while waiting above the top cube
+RIDEMIN: equ 48                 ; shortest ride, so the snake can follow
+qdisc:  ld (ix+oST),S_RIDE
+        ld (ix+oFLAG),1         ; the disc is behind the cubes
+        ld (ix+oTICK),0
+        ld (ix+oCNT),8          ; pause at the top
+        ld (ix+oVEL),0          ; 1 once he has let go of the disc
+        ld a,(qfrom+1)
+        ld (drow),a
+        ld c,a
+        ld a,(dside)
+        ld b,a
+        ld a,c
+        ld c,b
+        or a
+        call undisc
+        ld a,1                  ; the snake heads for where the disc was
+        ld (lure),a
+        ld h,(ix+oX)
+        ld l,0
+        ld (rx),hl
+        ld hl,fx_ride
+        jp fxq
+
+qride:  ld a,(ix+oVEL)
+        or a
+        jr nz,qrdrop
+        inc (ix+oTICK)
+        ld a,(ix+oY)
+        cp 7+32+1
+        jr c,qrd1
+        sub 2                   ; beside the pyramid: follow its edge
+        ld (ix+oY),a
+        ld hl,(rx)
+        ld de,341               ; 16 pixels in 12 ticks, 8.8
+        ld a,(dside)
+        or a
+        jr z,qrd0
+        ld de,-341
+qrd0:   add hl,de
+        ld (rx),hl
+        ld (ix+oX),h
+        ret
+qrd1:   cp RIDETOP              ; level with the top cube: on over the top
+        jr z,qrd2
+        ld b,-1
+        jr nc,qrd1a
+        ld b,1                  ; (row 0 discs start a little higher)
+qrd1a:  add a,b
+        ld (ix+oY),a
+qrd2:   ld a,(ix+oX)
+        cp 120
+        jr z,qrd4
+        jr nc,qrd3
+        add a,2
+        cp 120
+        jr c,qrd3b
+        jr qrd3a
+qrd3:   sub 2
+        cp 120
+        jr nc,qrd3b
+qrd3a:  ld a,120
+qrd3b:  ld (ix+oX),a
+        ret
+qrd4:   ld a,(ix+oY)
+        cp RIDETOP
+        ret nz
+        ld a,(ix+oCNT)          ; wait there a moment
+        or a
+        jr z,qrd5
+        dec (ix+oCNT)
+        ret
+qrd5:   ld a,(ix+oTICK)
+        cp RIDEMIN
+        ret c
+        ld (ix+oVEL),1
+        ld (ix+oFLAG),0         ; in front of the cubes again
+        ld (ix+oDIR),3
+        ld hl,fx_arrive         ; until he lands
+        jp fxq
+qrdrop: ld a,(ix+oY)
+        add a,3
+        ld (ix+oY),a
+        cp 7+32
+        ret c
+        ld (ix+oROW),0
+        ld (ix+oCOL),0
+        call toplace
+        ld (ix+oST),S_IDLE
+        call lurechk
+        ld a,40
+        ld (spawnc),a
+        ld hl,fx_hit-2          ; an end marker: silence
+        call fxq
+        jp qland
+
+; back on the top cube: a snake still on the way to the disc's old place
+; gives up the chase, unless he is so close that he cannot stop himself
+LUREMAX: equ 2                  ; hops
+lurechk: ld hl,objs+OSIZE
+        ld b,NOBJ-1
+        ld de,OSIZE
+lch1:   ld a,(hl)
+        cp T_SNK
+        jr z,lch2
+        add hl,de
+        djnz lch1
+lch0:   xor a
+        ld (lure),a
+        ret
+lch2:   ld de,oROW
+        add hl,de
+        ld e,(hl)               ; E = row, D = col
+        inc hl
+        ld d,(hl)
+        ld a,(drow)
+        or a                    ; (not if that was the top cube itself)
+        jr z,lch0
+        ld c,a
+        sub e
+        call lchabs
+        jr nc,lch0
+        ld a,(dside)            ; 2*col-row of the disc's cube is -row or row
+        or a
+        ld a,c
+        jr nz,lch3
+        neg
+lch3:   add a,e
+        sub d
+        sub d
+        call lchabs
+        jr nc,lch0
+        ret
+lchabs: jp p,lch4               ; carry if A is within reach
+        neg
+lch4:   cp LUREMAX+1
+        ret
+
+; ---------------------------------------------------------------- enemies
+foesmove: ld ix,objs+OSIZE
+        ld b,NOBJ-1
+fmv1:   push bc
+        ld a,(ix+oTYPE)
+        or a
+        call nz,foe
+        ld de,OSIZE
+        add ix,de
+        pop bc
+        djnz fmv1
+        ret
+
+foe:    ld a,(ix+oST)
+        cp S_HOP
+        jp z,foehop
+        cp S_DROP
+        jp z,foedrop
+        cp S_FALL
+        jp z,foefall
+; resting
+        ld a,(ix+oCNT)
+        or a
+        jr z,foego
+        dec (ix+oCNT)
+        ret
+foego:  ld a,(ix+oTYPE)
+        cp T_SNK
+        jp z,snake
+        cp T_UGG
+        jr z,ugggo
+        cp T_WRG
+        jr z,wrggo
+        cp T_PUR
+        jr nz,fgo1
+        ld a,(ix+oROW)          ; the egg hatches at the bottom
+        cp 6
+        jr c,fgo1
+        ld (ix+oTYPE),T_SNK     ; and he is off at once, as fast as his ball
+        ld (ix+oDIR),3
+        jp snake
+fgo1:   call rnd
+        and 1
+        add a,2
+fgo2:   call hop
+        ld a,(ix+oTYPE)         ; heard setting off: all but the purple ball
+        cp T_PUR
+        jr z,fgo3
+        cp T_UGG
+        jr nc,fgo3
+        ld hl,fx_up
+        call fxe
+fgo3:   ld a,(ix+oTYPE)         ; Ugg and Wrongway use a grid one row lower
+        cp T_UGG
+        jr nc,fgo4
+        call onpyr
+        ret c
+        ld (ix+oFLAG),2
+        ret
+fgo4:   ld a,(ix+oROW)          ; on the side of cube (row-1, col or col-1)
+        dec a
+        ld b,a
+        ld c,(ix+oCOL)
+        ld a,(ix+oTYPE)
+        cp T_WRG
+        jr z,fgo5
+        dec c
+fgo5:   ld a,b
+        cp 7
+        jr nc,fgo6
+        cp c
+        ret nc
+fgo6:   ld (ix+oFLAG),2
+        ret
+ugggo:  call rnd                ; up-left or straight left
+        and 1
+        ld a,1
+        jr z,fgo2
+        ld a,5
+        jr fgo2
+wrggo:  call rnd
+        and 1
+        jr z,fgo2
+        ld a,4
+        jr fgo2
+
+foefall: call fallob
+        ret nc
+        ld a,(ix+oTYPE)
+        cp T_SNK
+        jr z,snkgone
+        ld (ix+oTYPE),0
+        ret
+snkgone: xor a
+        ld (lure),a
+        ld (ix+oTYPE),a
+        ld bc,&0500
+        call addsc
+        ld a,(spawnc)
+        add a,25
+        ld (spawnc),a
+        ret
+
+foehop: call hopstep
+        ret nz
+        ld (ix+oST),S_IDLE
+        call setrest
+        bit 1,(ix+oFLAG)
+        jr nz,foeoff
+        call foeland
+        ld a,(ix+oTYPE)
+        cp T_PUR
+        jr nz,fhp1
+        ld a,(ix+oROW)
+        cp 6
+        ret nz
+        ld (ix+oCNT),31         ; the egg lies there a while
+        ret
+fhp1:   cp T_SLK
+        jr z,fhp2
+        cp T_SAM
+        ret nz
+fhp2:   ld b,(ix+oROW)          ; Slick and Sam spoil the cubes
+        ld c,(ix+oCOL)
+        call cubeix
+        ld hl,cubes
+        call addhl
+        ld a,(hl)
+        ex de,hl
+        ld hl,slickc
+        call addhl
+        ld a,(hl)
+        ld (de),a
+        ret
+; the sound of this one landing
+foeland: ld a,(ix+oTYPE)
+        ld hl,fx_snake
+        cp T_SNK
+        jp z,fxe
+        ld hl,fx_side
+        cp T_UGG
+        jp nc,fxe
+        ld hl,fx_land
+        jp fxe
+; how long this one rests between hops
+setrest: ld a,(ix+oTYPE)
+        ld hl,rests-2
+        call addhl
+        ld a,(hl)
+        ld (ix+oCNT),a
+        ret
+;            red grn pur snk slk sam ugg wrg
+rests:  defb 5,  5,  5,  6,  7,  7,  5,  5
+foeoff: ld (ix+oST),S_FALL
+        ld (ix+oVEL),4
+        ld a,(ix+oDIR)
+        cp 2
+        jr nc,fof1
+        set 0,(ix+oFLAG)
+fof1:   ld a,(ix+oTYPE)
+        cp T_SNK
+        ret nz
+        ld hl,objs+OSIZE        ; as he starts to fall, all the others vanish
+        ld b,NOBJ-1
+        ld de,OSIZE
+sng1:   ld (hl),0
+        add hl,de
+        djnz sng1
+        ld (ix+oTYPE),T_SNK
+        ld hl,fx_snkfall
+        jp fxe
+
+foedrop: inc (ix+oVEL)
+        ld a,(ix+oY)
+        add a,(ix+oVEL)
+        ld (ix+oY),a
+        cp 24+7+32
+        ret c
+        call toplace
+        ld (ix+oST),S_IDLE
+        call setrest
+        call foeland
+        ld a,(ix+oTYPE)
+        cp T_SLK
+        jp z,fhp2
+        cp T_SAM
+        jp z,fhp2
+        ret
+
+; the snake: one hop nearer the cube the player last landed on, or if he is
+; there already, wherever the player has gone from it.  After a disc is
+; taken he makes for the cube it was beside, and then leaps off after it.
+snake:  ld a,(lure)
+        or a
+        jr z,snk1
+        ld a,(drow)
+        ld d,a
+        ld a,(dside)
+        or a
+        ld e,0
+        jr z,snk2
+        ld e,d
+snk2:   ld a,d
+        cp (ix+oROW)
+        jr nz,snk5
+        ld a,e
+        cp (ix+oCOL)
+        ld a,(ix+oROW)
+        jr nz,snkdn             ; along the row: dip down, to keep clear of
+        ld a,(dside)            ; the top cube
+        xor 1                   ; there: off he goes
+        jr snk9
+snk1:   ld de,(qlast)           ; D=row E=col
+        ld a,d
+        cp (ix+oROW)
+        jr nz,snk5
+        ld a,e
+        cp (ix+oCOL)
+        jr nz,snk5
+        ld a,(objs+oFLAG)
+        and 6
+        ret nz                  ; he has jumped off: wait and see
+        ld de,(objs+oROW)       ; E=row D=col
+        ld a,e
+        ld e,d
+        ld d,a
+snk5:   ld a,(ix+oROW)
+        cp d
+        jr nc,snkup
+snkdn:  cp 6
+        jr z,snkup
+        ld a,(ix+oCOL)          ; down: right if he is to the right, or left
+        cp e
+        ld a,2
+        jr c,snk9
+        inc a
+        jr snk9
+snkup:  ld a,e                  ; up: left if he is to the left, or right
+        cp (ix+oCOL)
+        ld a,0
+        jr nc,snk9
+        inc a
+snk9:   call hop
+        call onpyr
+        ret c
+        ld (ix+oFLAG),2
+        ret
+
+; ---------------------------------------------------------------- new enemies
+; Each round has its own list, worked through in order and repeated.  They
+; come faster as the cubes are completed.
+spawn:  ld a,(objs+oST)
+        cp S_RIDE
+        ret nc                  ; nobody new while he is on a disc
+        ld hl,spawnc
+        ld a,(hl)
+        or a
+        jr z,spn0
+        dec (hl)
+        ret nz
+spn0:   ld (hl),1               ; (try again next time if there is no room)
+        ld ix,objs+OSIZE
+        ld b,NOBJ-1
+        ld de,OSIZE
+spn1:   ld a,(ix+oTYPE)
+        or a
+        jr z,spn2
+        add ix,de
+        djnz spn1
+        ret
+spn2:   call interval
+        ld (spawnc),a
+spn3:   ld hl,(foelist)
+        ld a,(foeseq)
+        ld c,a
+        call addhl
+        ld a,(hl)
+        cp 255
+        jr nz,spn4
+        xor a                   ; back to the start of the list
+        ld (foeseq),a
+        jr spn3
+spn4:   ld b,a
+        ld a,c
+        inc a
+        ld (foeseq),a
+        ld a,b
+        and 15
+        cp T_GRN
+        jr nz,spn5
+        ld a,(grnleft)          ; so many green balls and no more
+        or a
+        jr z,spn3
+spn5:   ld a,b
+        and 15
+        cp T_PUR
+        jr nz,spn6
+        call snkhere            ; one snake at a time
+        jr c,spn3
+spn6:   ld a,b
+        push ix
+        pop hl
+        ld b,OSIZE
+spn7:   ld (hl),0
+        inc hl
+        djnz spn7
+        ld hl,(slowhop)
+        bit 7,a
+        jr z,spn8
+        ld hl,(fasthop)
+spn8:   ld (ix+oHOP),l
+        ld (ix+oHOP+1),h
+        and 15
+        ld (ix+oTYPE),a
+        cp T_UGG
+        jr z,spu
+        cp T_WRG
+        jr z,spw
+        ld (ix+oST),S_DROP      ; falls onto the second row
+        ld (ix+oROW),1
+        ld (ix+oDIR),3
+        call rnd
+        and 1
+        ld (ix+oCOL),a
+        call toplace
+        ld (ix+oY),8
+        ld (ix+oVEL),-1         ; 11 ticks to fall
+        ret
+spw:    ld (ix+oROW),7          ; bottom left corner
+        ld (ix+oDIR),0
+        jr spv
+spu:    ld (ix+oROW),7          ; bottom right corner
+        ld (ix+oCOL),7
+        ld (ix+oDIR),1
+spv:    ld (ix+oCNT),9
+        ld hl,hopside
+        ld (ix+oHOP),l
+        ld (ix+oHOP+1),h
+        jp toplace
+
+; carry if there is a snake or his egg about.  Keeps B
+snkhere: push bc
+        ld hl,objs+OSIZE
+        ld b,NOBJ-1
+        ld de,OSIZE
+snh1:   ld a,(hl)
+        sub T_PUR
+        cp 2
+        jr c,snh2
+        add hl,de
+        djnz snh1
+        or a
+snh2:   pop bc
+        ret
+
+; ticks until the next enemy -> A
+interval: ld hl,cubes
+        ld bc,&1c00             ; B=28 C=0
+int1:   ld a,(hl)
+        cp 2
+        jr z,int2
+        inc c
+int2:   inc hl
+        djnz int1
+        ld l,c
+        ld h,b
+        ld a,(spshift)
+int3:   add hl,hl
+        dec a
+        jr nz,int3
+        ld a,(spbase)
+        call addhl
+        ld d,h                  ; *13/32
+        ld e,l
+        add hl,hl
+        add hl,de
+        add hl,hl
+        add hl,hl
+        add hl,de
+        add hl,hl
+        add hl,hl
+        add hl,hl
+        ld a,h
+        ret
+
+; ---------------------------------------------------------------- collisions
+collide: ld a,(objs+oST)
+        cp S_DROP
+        ret nc
+        ld a,(objs+oFLAG)
+        and 6
+        ret nz
+        ld ix,objs+OSIZE
+        ld b,NOBJ-1
+col1:   ld a,(ix+oTYPE)
+        or a
+        jp z,col9
+        ld a,(ix+oST)
+        cp S_FALL
+        jr z,col9
+        ld a,(objs+oX)
+        sub (ix+oX)
+        jr nc,col2
+        neg
+col2:   cp 9
+        jr nc,col9
+        ld a,(objs+oY)
+        sub (ix+oY)
+        jr nc,col3
+        neg
+col3:   cp 10
+        jr nc,col9
+        ld a,(ix+oTYPE)
+        cp T_GRN
+        jr z,colgrn
+        cp T_SLK
+        jr z,colss
+        cp T_SAM
+        jr z,colss
+        ld a,1
+        ld (dead),a
+        ld hl,fx_hit-2          ; an end marker: hush the enemy that hit him
+        call fxe
+        ld a,(ix+oTYPE)
+        cp T_SNK
+        ld a,1                  ; 1 a ball, 2 the snake, 3 Ugg or Wrongway:
+        jr c,colknk             ; heard once he is on the screen like that
+        ld a,2
+        jr z,colknk
+        inc a
+colknk: ld (knocked),a
+        jp fxq
+colgrn: ld a,(frzt)
+        ld (freeze),a
+        ld hl,grnleft
+        ld a,(hl)
+        or a
+        jr z,colgr1
+        dec (hl)
+colgr1: EQU $
+        push bc
+        ld bc,&0100
+        call addsc
+        pop bc
+        call greenst
+        ld (ix+oTYPE),0
+        jr col9
+colss:  push bc
+        ld bc,&0300
+        call addsc
+        pop bc
+        ld hl,fx_prize
+colz:   ld (ix+oTYPE),0
+        call fxq
+col9:   ld de,OSIZE
+        add ix,de
+        dec b
+        jp nz,col1
+        ret
+
+; ---------------------------------------------------------------- build the draw list
+drawobs: xor a
+        ld (ndraw),a
+        ld ix,objs+(NOBJ-1)*OSIZE
+        ld b,NOBJ
+dro1:   push bc
+        ld a,(ix+oTYPE)
+        or a
+        call nz,drawob
+        ld de,-OSIZE
+        add ix,de
+        pop bc
+        djnz dro1
+        ret
+
+drawob: ld a,(ix+oFLAG)
+        and 1
+        ld (dflag),a
+        ld e,0                  ; E = 1 while airborne
+        ld a,(ix+oST)
+        cp S_HOP
+        jr z,dob1
+        cp S_DROP
+        jr z,dob1
+        cp S_FALL
+        jr nz,dob2
+dob1:   inc e
+dob2:   ld a,(ix+oTYPE)
+        cp T_UGG
+        jp nc,dobug
+        cp T_SLK
+        jp nc,dobss
+        cp T_SNK
+        jp z,dobsn
+        cp T_Q
+        jr z,dobq
+        ld hl,ballid-2          ; balls: squashed / round
+        call addhl
+        ld a,(hl)
+        add a,e
+        jp dobput
+dobq:   ld a,(ix+oDIR)
+        add a,a
+        add a,e
+        ld d,a
+        ld a,(ix+oST)
+        cp S_RIDE
+        ld a,d
+        jp nz,dobput
+        ld a,(ix+oVEL)          ; airborne pose as he drops
+        add a,d
+        call dobput             ; riding: when drawing behind the scenery the
+                                ; first sprite is nearest, so the disc is second
+        ld a,(ix+oVEL)
+        or a
+        ret nz                  ; he has dropped off it
+        ld a,(anim)
+        rrca
+        rrca
+        and 3
+        add a,58
+        ld b,(ix+oX)
+        push af
+        ld a,(ix+oY)
+        add a,10
+        ld c,a
+        pop af
+        ld d,1
+        jp addspr
+dobsn:  ld a,(ix+oDIR)
+        ld c,a
+        add a,a
+        add a,e
+        add a,12
+        push bc
+        push de
+        call dobput
+        pop de
+        pop bc
+        ld a,e
+        or a
+        ret z
+        ld a,(ix+oY)            ; stretched out: head above
+        sub 16
+        ret c
+        ld b,(ix+oX)
+        push bc
+        ld c,a
+        pop hl
+        ld a,l
+        add a,8
+        jr dobp2
+dobss:  ld hl,ssbase-T_SLK      ; Slick, Sam: DL then DR frames
+        call addhl
+        ld d,(hl)
+        ld a,(ix+oDIR)
+        cp 2
+        ld a,d
+        jr nz,dobfr
+        add a,4
+        jr dobfr
+dobug:  ld hl,ugbase-T_UGG
+        call addhl
+        ld d,(hl)
+        ld a,(ix+oDIR)
+        cp 4
+        ld a,d
+        jr c,dobfr
+        add a,4
+dobfr:  ld d,a                  ; frame 0 at rest, 3 then 1 in the air
+        ld a,e
+        or a
+        ld a,d
+        jr z,dobput
+        ld a,(ix+oTICK)
+        cp 5
+        ld a,d
+        jr nc,dobf1
+        add a,3
+        jr dobput
+dobf1:  inc a
+dobput: ld b,(ix+oX)
+        ld c,(ix+oY)
+dobp2:  push af
+        ld a,(dflag)
+        ld d,a
+        pop af
+        jp addspr
+ballid: defb 22,24,20
+ssbase: defb 42,50
+ugbase: defb 26,34
+
+; ======================================================================
+;  Data
+; ======================================================================
+rndpal: mdat "build/rounds.bin"  ; palettes; colours of each round; the rest
+snddata: mdat "build/snd.bin"
+        include "build/gen.inc"
+rndcol: equ rndpal+NPAL*5
+rndtab: equ rndcol+numrounds
+font:   mdat "build/font.bin"
+        ds align 256
+masktab: mdat "build/masktab.bin"
+inktab: defs 4                  ; must not cross a page
+palram: defs 16
+spreven: mdat "build/spr_even.bin"
+sprodd: mdat "build/spr_odd.bin"
+
+bss:    EQU $
+seed:   equ bss
+shown:  equ bss+2               ; 2 x 32
+nsaved: equ bss+66              ; 2
+ndraw:  equ bss+68
+dlist:  equ bss+69              ; 24 x 4
+linebuf: equ bss+165            ; 104
+chans:  equ bss+269             ; 5 x 2
+octs:   equ bss+279             ; 3
+chno:   equ bss+282
+chval:  equ bss+283
+chptr:  equ bss+284
+topc:   equ bss+314             ; 3
+nextc:  equ bss+286             ; 3: what the player turns each state into
+slickc: equ bss+289             ; 3: and Slick and Sam
+slowhop: equ bss+292            ; 2: this round's two hop tables
+fasthop: equ bss+294            ; 2
+foelist: equ bss+296            ; 2
+spbase: equ bss+298             ; interval between enemies: base + (cubes
+spshift: equ bss+299            ; still to do << shift), in 1/61.5 s
+frzt:   equ bss+300             ; how long a green ball freezes things
+nplay:  equ bss+301             ; players in this game
+curpl:  equ bss+302             ; whose turn: 0 or 1
+sayturn: equ bss+303            ; announce the player next time
+attract: equ bss+304            ; the game is playing itself
+demoptr: equ bss+305            ; 2 (also used by the instructions)
+democt: equ bss+307
+itext:  equ bss+308             ; 2: paragraph to draw on the next two frames
+itcnt:  equ bss+310
+demox:  equ bss+312
+demoy:  equ bss+313
+credits: equ bss+330
+coinold: equ bss+331            ; keys held last time
+startold: equ bss+332
+coindue: equ bss+333            ; coin sound to play
+keynow: equ bss+336             ; any key down at the last frame?
+keyhit: equ bss+337             ; follows it: 255 = one has been pressed since anyk looked
+rdfn:   equ bss+335
+rdfsave: equ linebuf            ; 14
+crcnt:  equ bss+334             ; frames on which to redraw the credits
+anim:   equ bss+320
+discid: equ bss+321
+discl0: equ bss+324
+discr0: equ bss+325
+grnleft0: equ bss+311
+undadr: equ bss+326
+undcnt: equ bss+328
+huddirt: equ bss+329
+demo:   equ bss+349
+won:    equ bss+350
+dead:   equ bss+351
+lure:   equ bss+352
+freeze: equ bss+353
+qwant:  equ bss+357
+qwttl:  equ bss+358
+rawold: equ bss+359
+qfrom:  equ bss+360             ; 2: col, row
+dside:  equ bss+362
+drow:   equ bss+363
+rx:     equ bss+364
+lvptr:  equ bss+372
+crmsg:  equ bss+366             ; 2: message to go with them
+govp:   equ bss+374
+tx:     equ bss+376
+pageno: equ bss+377
+fireup: equ bss+378
+dflag:  equ bss+379
+hitab:  equ bss+380             ; 8 x 6
+objs:   equ bss+428             ; 10 x 16
+; one player's game: swapped with the other player's at the end of a turn
+pstate: equ bss+588
+cubes:  equ pstate              ; 28
+discl:  equ pstate+28           ; discr must follow
+discr:  equ pstate+29
+score:  equ pstate+30           ; 3, BCD, high first
+nextlf: equ pstate+33           ; 2, high first
+lives:  equ pstate+35
+bonus:  equ pstate+36           ; 2
+level:  equ pstate+38           ; round must follow
+round:  equ pstate+39
+rndix:  equ pstate+40
+foeseq: equ pstate+41           ; place in the round's list of enemies
+spawnc: equ pstate+42           ; ticks to the next one
+grnleft: equ pstate+43          ; green balls still to be caught
+qlast:  equ pstate+44           ; 2: col, row he last landed on
+fresh:  equ pstate+46           ; 1 = about to start a round
+PSIZE:  equ 47
+pother: equ pstate+PSIZE        ; the same for the other player
+bssend: equ pother+PSIZE
+
+        org &8000
+        dump 4,0
+        mdat "build/samples.bin"
+        dump artpage,0
+        mdat "build/art.bin"
+        dump artpage,&3800
+        mdat "build/ring.bin"
+
+; ======================================================================
+;  Upper block: page text and the redefine page.  Kept in the artwork page
+;  and copied at the start to F000, above each screen, so that it is always
+;  there while a screen is switched in.
+; ======================================================================
+        org UPPER
+        dump artpage,UPOFF
+ttxt2:
+        defb 4,44,2
+        defm "WHO IS WHO"
+        defb 0
+        defb 18,2,14
+        defm "HALF WAY 15   TARGET COLOR 25"
+        defb 0
+        defb 28,2,14
+        defm "UNUSED DISK 50"
+        defb 0
+        defb 46,26,15
+        defm "RED AND PURPLE ARE DEADLY"
+        defb 0
+        defb 64,26,15
+        defm "GREEN BALL FREEZES  100"
+        defb 0
+        defb 82,26,15
+        defm "CATCH SLICK AND SAM 300"
+        defb 0
+        defb 98,26,15
+        defm "LURE THE SNAKE OFF"
+        defb 0
+        defb 108,26,15
+        defm "WITH A DISK         500"
+        defb 0
+        defb 122,2,14
+        defm "PLAYER 1 KEYS"
+        defb 0
+        defb 122,66,14
+        defm "PLAYER 2 KEYS"
+        defb 0
+        defb 132,2,8
+        defb A_P1+1,32,A_P1+2,0
+        defb 142,2,8
+        defb A_P1+3,32,A_P1+4,0
+        defb 132,66,8
+        defb A_P2+1,32,A_P2+2,0
+        defb 142,66,8
+        defb A_P2+3,32,A_P2+4,0
+        defb 154,2,14
+        defm "OR JOYSTICK, 2ND FOR PLAYER 2"
+        defb 0
+        defb 164,2,8
+        defm "UP    UP-RIGHT"
+        defb 0
+        defb 164,62,8
+        defm "RIGHT DOWN-RIGHT"
+        defb 0
+        defb 174,2,8
+        defm "LEFT  UP-LEFT"
+        defb 0
+        defb 174,62,8
+        defm "DOWN  DOWN-LEFT"
+        defb 0
+        defb 184,2,14
+        defb A_PAUSE+1
+        defm " PAUSE"
+        defb 0
+        defb 184,66,14
+        defb A_QUIT+1
+        defm " QUIT"
+        defb 0,255
+howt1:  defb 20,30,11
+        defm "JUMP ON SQUARES TO"
+        defb 0
+        defb 28,30,11
+        defm "CHANGE THEM TO"
+        defb 0
+        defb 36,30,11
+        defm "THE TARGET COLOR"
+        defb 0,255
+howt2:  defb 50,33,11
+        defm "STAY ON PLAYFIELD!"
+        defb 0
+        defb 58,33,11
+        defm "JUMPING OFF RESULTS"
+        defb 0
+        defb 66,33,11
+        defm "IN A FATAL PLUMMET"
+        defb 0
+        defb 74,33,11
+        defm "UNLESS A DISK IS THERE"
+        defb 0,255
+howt3:  defb 88,36,11
+        defm "AVOID ALL OBJECTS"
+        defb 0
+        defb 96,36,11
+        defm "AND CREATURES THAT"
+        defb 0
+        defb 104,36,11
+        defm "ARE NOT GREEN"
+        defb 0,255
+howt4:  defb 118,39,11
+        defm "USE SPINNING DISKS"
+        defb 0
+        defb 126,39,11
+        defm "TO LURE SNAKE TO"
+        defb 0
+        defb 134,39,11
+        defm "HIS DEATH"
+        defb 0,255
+howt5:  defb 148,42,11
+        defm "EXTRA LIFE AT"
+        defb 0
+        defb 156,42,8
+        defm "8000"
+        defb 0
+        defb 156,62,11
+        defm "AND EACH"
+        defb 0
+        defb 164,42,11
+        defm "ADDITIONAL"
+        defb 0
+        defb 164,86,8
+        defm "14000"
+        defb 0,255
+
+ttxt3:  defb 170,24,15
+        defb A_COIN+1
+        defm " COIN  "
+        defb A_ONE+1
+        defm " OR "
+        defb A_TWO+1
+        defm " START"
+        defb 0,255
+
+keynames: EQU $
+        defm "SHFZ  X  C  V  F1 F2 F3 "
+        defm "A  S  D  F  G  F4 F5 F6 "
+        defm "Q  W  E  R  T  F7 F8 F9 "
+        defm "1  2  3  4  5  ESCTABCAP"
+        defm "0  9  8  7  6  -  +  DEL"
+        defm "P  O  I  U  Y  =  QUOF0 "
+        defm "RETL  K  J  H  ;  :  EDT"
+        defm "SPCSYMM  N  B  ,  .  INV"
+        defm "CTLUP DN LF RT "
+
+; ---------------------------------------------------------------- redefine keys
+redef:  ld sp,STACK
+        xor a
+        ld (attract),a
+        call newscr
+        ld hl,rdftxt
+        ld (govp),hl
+        ld hl,rdfpage
+        call both
+        call titpal
+        xor a
+rdf1:   ld (rdfn),a             ; which one we are asking for
+        ld hl,rdflist
+        call both
+        ld a,(rdfn)
+        cp NACT
+        jp z,rdfend
+rdf2:   call waitfr                    ; let go of everything first
+        call scankey
+        cp 255
+        jr nz,rdf2
+rdf3:   call waitfr
+        call scankey
+        cp 255
+        jr z,rdf3
+        ld c,a
+        call waitfr
+        call scankey
+        cp c
+        jr nz,rdf3
+        cp K_RET                ; keep this one
+        jr z,rdf8
+        ld hl,keymap            ; remember them in case it will not do
+        ld de,rdfsave
+        push bc
+        ld bc,NACT
+        ldir
+        pop bc
+        ld a,(rdfn)
+        ld hl,keymap
+        call addhl
+        ld b,(hl)               ; B=old key C=new key
+        push hl
+        ld hl,keymap            ; anything else using it takes the old one
+        ld de,NACT              ; D counts up, E down
+rdf4:   ld a,(hl)
+        cp c
+        jr nz,rdf5
+        ld a,(rdfn)             ; but the two players may share a jump key
+        or d
+        cp 8
+        jr nc,rdf4a
+        ld a,(rdfn)
+        xor d
+        and 4
+        jr nz,rdf5
+rdf4a:  ld (hl),b
+rdf5:   inc hl
+        inc d
+        dec e
+        jr nz,rdf4
+        pop hl
+        ld (hl),c
+        ld hl,keymap+A_COIN     ; K must stay free on the title pages
+        ld b,3
+rdf6:   ld a,(hl)
+        cp K_K
+        jr z,rdf7
+        inc hl
+        djnz rdf6
+        jr rdf8
+rdf7:   ld hl,rdfsave
+        ld de,keymap
+        ld bc,NACT
+        ldir
+        ld hl,rdfno
+        ld (govp),hl
+        ld hl,rdfmsg
+        call both
+        jp rdf2
+rdf8:   ld hl,rdftxt
+        ld (govp),hl
+        ld hl,rdfmsg
+        call both
+        ld a,(rdfn)
+        inc a
+        jp rdf1
+rdfend: call joymasks
+        ld b,60
+rdf9:   call waitfr
+        djnz rdf9
+rdf10:  call waitfr
+        call scankey
+        cp 255
+        jr nz,rdf10
+        jp title
+
+; which number keys the joysticks may still use
+joymasks: ld de,&1f1f           ; D for keys 6-0, E for 1-5
+        ld hl,keymap
+        ld b,NACT
+jym1:   ld a,b                  ; coin and starts do not matter in a game
+        sub NACT-A_TWO
+        cp 3
+        jr c,jym4
+        ld a,(hl)
+        and &f8
+        cp 32
+        jr z,jym2
+        cp 24
+        jr nz,jym4
+jym2:   ld c,a
+        ld a,(hl)
+        and 7
+        cp 5
+        jr nc,jym4
+        push hl
+        ld hl,bittab
+        call addhl
+        ld a,(hl)
+        pop hl
+        cpl
+        bit 5,c
+        jr z,jym3
+        and d
+        ld d,a
+        jr jym4
+jym3:   and e
+        ld e,a
+jym4:   inc hl
+        djnz jym1
+        ld a,d
+        ld (joym1),a
+        ld a,e
+        ld (joym2),a
+        ret
+
+; first key found down -> A, or 255
+scankey: xor a
+scn1:   push af
+        call keyp
+        jr nz,scn2
+        pop af
+        inc a
+        cp 69
+        jr nz,scn1
+        ld a,255
+        ret
+scn2:   pop af
+        ret
+
+rdfpage: ld hl,rdfhead
+        call texts
+rdfmsg: ld hl,(govp)
+        ld de,&8000+178*128+6
+        ld a,15
+        jp ptext
+rdflist: ld hl,rdflab
+        ld d,20
+        ld b,0
+rdl1:   push de
+        push bc
+        ld a,(rdfn)
+        cp b
+        ld a,2                  ; the one being asked for stands out
+        jr z,rdl2
+        ld a,11
+rdl2:   call setink
+        ld e,18
+        call yx
+rdl3:   ld a,(hl)
+        inc hl
+        or a
+        jr z,rdl4
+        call pchar
+        jr rdl3
+rdl4:   pop bc
+        pop de
+        push de
+        push bc
+        ld e,98
+        call yx
+        push de
+        ld a,32                 ; wipe the old name
+        call pchar
+        ld a,32
+        call pchar
+        ld a,32
+        call pchar
+        pop de
+        ld a,b
+        inc a
+        call pchar
+        pop bc
+        pop de
+        ld a,d
+        add a,10
+        ld d,a
+        inc b
+        ld a,b                  ; a gap after each player's four
+        cp 9
+        jr nc,rdl5
+        and 3
+        jr nz,rdl5
+        ld a,d
+        add a,7
+        ld d,a
+rdl5:   ld a,b
+        cp NACT
+        jp nz,rdl1
+        ret
+rdfhead: defb 4,38,14
+        defm "REDEFINE KEYS"
+        defb 0,255
+rdftxt: defm "PRESS NEW KEY, RETURN TO KEEP"
+        defb 0
+rdfno:  defm "K IS USED TO GET TO THIS PAGE"
+        defb 0
+rdflab: defm "P1 JUMP UP-LEFT"
+        defb 0
+        defm "P1 JUMP UP-RIGHT"
+        defb 0
+        defm "P1 JUMP DOWN-LEFT"
+        defb 0
+        defm "P1 JUMP DOWN-RIGHT"
+        defb 0
+        defm "P2 JUMP UP-LEFT"
+        defb 0
+        defm "P2 JUMP UP-RIGHT"
+        defb 0
+        defm "P2 JUMP DOWN-LEFT"
+        defb 0
+        defm "P2 JUMP DOWN-RIGHT"
+        defb 0
+        defm "FIRE"
+        defb 0
+        defm "INSERT COIN"
+        defb 0
+        defm "ONE PLAYER"
+        defb 0
+        defm "TWO PLAYERS"
+        defb 0
+        defm "PAUSE"
+        defb 0
+        defm "QUIT GAME"
+        defb 0
+msgwipe: defm "                               "
+        defb 0
+; back to the main page, with any message there is
+anyk2:  ld sp,STACK
+        call titinit
+        ld hl,(crmsg)
+        push hl
+        call newscr
+        pop hl
+        ld (crmsg),hl
+        jp titleB
+        ds UPTUNES-$
+        mdat "build/tunes.bin"
+        ds QUICKUP-$
+        mdat "build/bonus.bin"
+; noises: SAA frequency, octave and volume every 1/25 s
+nzsnk:  defb 94,90,56,87,56,86,178,85,208,99,147,114
+        defb 132,79,233,79,198,62,11,94,166,92,126,91
+        defb 198,74,56,103,11,102,94,115,134,114,255,255
+nzugg:  defb 94,58,233,75,233,74
+        defb 1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,255,255     ; and quiet until he swears
+        ds GRNUP-$
+        mdat "build/green.bin"
+hshi: EQU $
+        defb 28
+        defm "HI THERE!"
+        defb 0
+        defb 26,10,13
+        defm "WELCOME TO THE NOSER ELITE!"
+        defb 0
+        defb 34,28,13
+        defm "YOUR RANKING IS"
+        defb 0
+        defb 56,16,13
+        defm "JUMP KEYS SELECT LETTERS"
+        defb 0
+        defb 64,34,13
+        defm "FIRE WILL ENTER"
+        defb 0
+        defb 76,2,13
+        defm "USE RUB TO ERASE, END WHEN DONE"
+        defb 0
+        defb 255
+hsgrid: EQU $
+        defb 160,78,7
+        defm "RUB"
+        defb 0
+        defb 160,94,11
+        defm "END"
+        defb 0
+        defb 182,18,13
+        defm "TIME"
+        defb 0
+        defb 255
+; once a frame, from the interrupt: notice a key even if nobody looks just then
+kbint:  call anyq
+        ld hl,keynow
+        ld e,(hl)
+        ld (hl),a
+        ret z
+        inc e
+        dec e
+        jr nz,kbi1
+        inc hl                  ; keyhit
+        ld (hl),255
+kbi1:   jp cheatk
+UPEND:  EQU $
+
+; ======================================================================
+;  Second upper block: the end of the game.  Kept behind the speech and
+;  copied to EB00, above the sprite save slots (17 at most) of each screen.  Nothing here
+;  may be written to, as there are two copies: variables live in objs
+; ======================================================================
+        org HSUP
+        dump HSPG,HSOFF
+hsent:  equ objs                ; 2: his entry in the table
+hsidx:  equ objs+2              ; where the ball is, 0-29
+hsn:    equ objs+3              ; letters entered
+hstick: equ objs+4              ; ticks left of the hop
+hsdir:  equ objs+5
+hsxy:   equ objs+6              ; 2: x, y of the letter it is on or hopping to
+hstime: equ objs+8              ; seconds left
+hssub:  equ objs+9
+hsold:  equ objs+10             ; last keys
+hsrank: equ objs+11             ; 0-7, 8 = not in the table
+GRIDY:  equ 100
+
+gameover: call musoff
+        call clrobj
+        xor a
+        ld (ndraw),a
+        call render
+        call render             ; everybody gone from both screens
+        ld a,(nplay)
+        dec a
+        ld hl,banner
+        call nz,both
+        call hsfind
+        ld b,1                  ; flash four times, or just once if there are
+        cp 8                    ; initials to be entered
+        jr c,gov1
+        ld b,4
+gov1:   push bc
+        ld hl,govon
+        call gov2
+        ld hl,govoff
+        call gov2
+        pop bc
+        djnz gov1
+        ld hl,govon
+        call gov2
+        jr hiscore
+gov2:   call both
+        ld b,8
+gov3:   push bc
+        call render
+        pop bc
+        djnz gov3
+        ret
+govon:  call govoff
+        ld hl,govtxt
+        jp texts
+govoff: ld de,&8000+92*128+40
+        jp strip
+
+; where does the score belong?  A = rank from 0, HL = the entry
+hsfind: ld hl,hitab
+        ld c,0
+hsf1:   push hl
+        inc hl
+        inc hl
+        inc hl
+        ld de,score
+        ld b,3
+hsf2:   ld a,(de)
+        cp (hl)
+        jr c,hsf3               ; lower than this one
+        jr nz,hsf4              ; higher
+        inc hl
+        inc de
+        djnz hsf2
+hsf3:   pop hl
+        ld de,6
+        add hl,de
+        inc c
+        ld a,c
+        cp 8
+        jr nz,hsf1
+        jr hsf5
+hsf4:   pop hl
+hsf5:   ld a,c
+        ld (hsrank),a
+        ld (hsent),hl
+        ret
+
+hiscore: ld a,(hsrank)
+        cp 8
+        jr z,hsdone
+        call hsins
+        call hsenter
+        ld a,1                  ; "bye bye"
+        call speak
+hsdone: call othergo            ; the other player may still have lives left
+        jp nz,turnover
+        call hsblack            ; the table, with the new names flashing
+        ld hl,hspage
+        call both
+        call hspal
+        ld b,6
+hsd1:   push bc
+        ld hl,hswipe
+        call hswait
+        ld hl,hson
+        call hswait
+        pop bc
+        djnz hsd1
+        jp title
+hswait: call both
+        ld b,13
+hsw1:   call waitfr
+        djnz hsw1
+        ret
+hspage: ld hl,hshead
+        call texts
+        ld de,30*256+42
+        ld bc,44*256+7
+        call hsbarn
+        ld ix,hsspr
+        call tsprs
+        jp tp3t
+hshead: defb 21,42,13
+        defm "HIGH SCORES"
+        defb 0,255
+hsspr:  defb 60,15,4, 180,15,6, 255
+hson:   ld c,0
+        jr hsr0
+hswipe: ld c,1
+hsr0:   ld hl,hsrow
+        call hsr1
+        ld hl,hsrow+1
+hsr1:   ld a,(hl)               ; row A: C=0 draw, 1 wipe
+        cp 8
+        ret nc
+        push bc
+        ld e,a
+        inc e
+        ld d,44
+        ld hl,hitab
+        ld b,8
+hsr2:   dec e
+        jr z,hsr3
+        ld a,d
+        add a,14
+        ld d,a
+        push de
+        ld de,6
+        add hl,de
+        pop de
+        dec b
+        jr hsr2
+hsr3:   bit 0,c
+        jr nz,hsr4
+        call tp3r
+        pop bc
+        ret
+hsr4:   ld e,34
+        call yx
+        ld bc,&0840
+        call stripn
+        pop bc
+        ret
+
+; make room in the table and put his score in
+hsins:  ld a,(hsrank)
+        ld c,a
+        ld hl,hsrow             ; the other player may be pushed down
+        ld a,(curpl)
+        ld e,a
+        xor 1
+        call addhl
+        ld a,(hl)
+        cp c
+        jr c,hsi1
+        cp 8
+        jr nc,hsi1
+        inc (hl)
+hsi1:   ld hl,hsrow
+        ld a,e
+        call addhl
+        ld (hl),c
+        ld a,7
+        sub c
+        jr z,hsi2
+        add a,a
+        ld c,a
+        add a,a
+        add a,c
+        ld c,a
+        ld b,0
+        ld hl,hitab+41
+        ld de,hitab+47
+        lddr
+hsi2:   ld hl,(hsent)
+        ld b,3
+hsi3:   ld (hl),32
+        inc hl
+        djnz hsi3
+        ex de,hl
+        ld hl,score
+        ld bc,3
+        ldir
+        ret
+
+hsblack: call newscr
+        xor a                   ; round 1 colours, but not shown yet
+        jp loadrnd1
+hspal:  ld hl,palram
+        jp setpal
+
+; enter the initials: a ball hops about on the letters
+hsenter: call hsblack
+        ld hl,hsform
+        call both
+        call hspal
+        ld a,30
+        ld (hstime),a
+        ld a,25
+        ld (hssub),a
+        ld a,&10                ; fire may still be held
+        ld (hsold),a
+        xor a
+        ld (hsn),a
+        ld (hstick),a
+        ld (qwttl),a
+        dec a
+        ld (qwant),a
+        inc a
+        call hsgoto
+        ld a,7
+        call hsline
+hse1:   xor a
+        ld (ndraw),a
+        call unspr
+        call hsinfo
+        call hsball
+        call drspr
+        call flip
+        ld hl,hssub             ; the clock
+        dec (hl)
+        jr nz,hse2
+        ld (hl),25
+        dec hl
+        dec (hl)
+        ret z
+hse2:   ld hl,hstick
+        ld a,(hl)
+        or a
+        jr z,hse3
+        dec (hl)
+        jr nz,hse1
+        ld hl,fx_hop            ; landed
+        call fxq
+        ld a,7
+        call hsline
+        jr hse1
+hse3:   call rdkeys
+        ld c,a
+        ld hl,hsold
+        ld b,(hl)
+        ld (hl),a
+        and 16
+        jr z,hse4
+        and b
+        jr nz,hse1
+        call hsfire
+        jr nz,hse1
+        ret
+hse4:   call input              ; the same keys as in the game
+        ld hl,qwant
+        ld a,(hl)
+        ld (hl),255
+        cp 255
+        jr z,hse1
+        ld c,a
+        xor a
+        ld (qwttl),a
+        ld a,c
+        call hshop
+        jr hse1
+
+; fire: Z = finished
+hsfire: ld hl,(hsent)
+        ld a,(hsn)
+        ld c,a
+        call addhl
+        ld a,(hsidx)
+        cp 29
+        ret z
+        cp 28
+        jr z,hsrub
+        ld b,a
+        ld a,c
+        cp 3
+        jr nc,hsnz
+        ld a,b
+        call hschr
+        ld (hl),a
+        ld a,c
+        inc a
+        ld (hsn),a
+        cp 3
+        ret nz
+        xor a                   ; that is all: on to END
+        call hsline
+        ld a,29
+        call hsgoto
+        ld a,7
+        call hsline
+        ld hl,(bontab+12)
+        call fxq
+hsnz:   or 1
+        ret
+hsrub:  ld a,c
+        or a
+        jr z,hsnz
+        dec a
+        ld (hsn),a
+        dec hl
+        ld (hl),32
+        jr hsnz
+; the character at place A
+hschr:  add a,65
+        cp 91
+        ret c
+        ld a,32
+        ret z
+        ld a,46
+        ret
+
+; start a hop in direction A: 0 UR 1 UL 2 DR 3 DL
+hshop:  ld (hsdir),a
+        push af
+        xor a
+        call hsline
+        ld a,(hsidx)
+        ld d,-1
+hsh1:   inc d                   ; D=row E=column
+        sub 6
+        jr nc,hsh1
+        add a,6
+        ld e,a
+        ld b,d                  ; odd rows are half a letter to the right
+        pop af
+        ld c,a
+        bit 1,c
+        jr z,hsh2
+        inc d
+        ld a,d
+        cp 5
+        jr nz,hsh3
+        ld d,0                  ; off the bottom: in at the top
+        inc b
+        jr hsh3
+hsh2:   dec d
+        jp p,hsh3
+        ld d,4
+hsh3:   ld a,b
+        and 1
+        add a,e
+        sub c                   ; left: one less
+        bit 1,c
+        jr z,hsh4
+        add a,2
+hsh4:   cp 6
+        jr c,hsh5
+        ld a,0
+        jr z,hsh5
+        ld a,5
+hsh5:   ld e,a
+        ld a,d
+        add a,a
+        add a,d
+        add a,a
+        add a,e
+        ld hl,hstick
+        ld (hl),7
+hsgoto: ld (hsidx),a
+        call hspos
+        ld (hsxy),de
+        ret
+; place A -> E=x D=y
+hspos:  ld d,GRIDY
+        ld e,36
+hsp1:   sub 6
+        jr c,hsp2
+        push af
+        ld a,d
+        add a,15
+        ld d,a
+        ld a,e
+        xor 36^52
+        ld e,a
+        pop af
+        jr hsp1
+hsp2:   add a,6
+        rrca
+        rrca
+        rrca
+        add a,e
+        ld e,a
+        ret
+
+; the line under the letter, in colour A
+hsline: ld hl,hsline1
+        ld c,a
+        push bc
+        call both
+        pop bc
+        ret
+hsline1: ld de,(hsxy)
+        ld a,d
+        add a,9
+        ld d,a
+        srl e
+; a line of 4 bytes at E=x byte D=y in colour C
+hsbar:  ld b,4
+hsbarn: call yx
+        ld a,c
+        rlca
+        rlca
+        rlca
+        rlca
+        or c
+hsb1:   ld (de),a
+        inc e
+        djnz hsb1
+        ret
+
+; the ball
+hsball: ld a,(hstick)
+        ld c,a
+        ld hl,hsdn
+        ld a,(hsdir)
+        and 2
+        jr nz,hsb2
+        ld hl,hsupt
+hsb2:   ld a,c
+        call addhl
+        ld a,(hsxy+1)
+        add a,32-20
+        sub (hl)
+        ld b,a                  ; y
+        ld hl,hsdx
+        ld a,c
+        call addhl
+        ld a,(hsdir)
+        rrca
+        ld a,(hl)
+        jr c,hsb5               ; going left: still to the right of it
+        neg
+hsb5:   ld hl,hsxy
+        add a,(hl)
+        sub 4
+        ld c,b
+        ld b,a
+        ld d,0
+        ld a,(hstick)
+        or a
+        ld a,24
+        jr z,hsb6
+        inc a
+hsb6:   jp addspr
+;       height above the letter it is going to, by ticks left
+hsdn:   defb 0,9,13,17,19,19,18,16
+hsdx:   defb 0,2,4,6,10,12,14,16
+hsupt:  defb 0,2,3,2,0,-4,-9,-15
+
+; clock and name
+hsinfo: ld a,8
+        call setink
+        ld a,(hstime)
+        ld de,&8000+182*128+42
+        cp 10
+        jr nc,hsn1
+        push af
+        ld a,48
+        call pchar
+        pop af
+hsn1:   call pnum
+        ld a,13
+        call setink
+        ld hl,(hsent)
+        ld de,&8000+182*128+82
+        ld b,3
+hsn2:   ld a,(hl)
+        inc hl
+        call pchar
+        djnz hsn2
+        ld a,(hsn)              ; lines under the letters so far and the next
+        ld b,a
+        inc b
+        ld c,7
+        ld de,191*256+82
+hsn3:   push bc
+        push de
+        call hsbar
+        pop de
+        pop bc
+        ld a,e
+        add a,4
+        ld e,a
+        cp 94
+        ret z
+        djnz hsn3
+        ld c,0
+        inc b
+        jr hsn3
+
+hsrk2:  EQU $
+        defm "YOU ARE SECOND ONLY TO ONE"
+        defb 0
+        defm " YOU MUST KNOW SOMETHING! "
+        defb 0
+        defm " YOU MAKE IT LOOK SO EASY!"
+        defb 0
+        defm "AN OUTSTANDING ACHIEVEMENT"
+        defb 0
+        defm "QUITE IMPRESSIVE ACTUALLY "
+        defb 0
+        defm "AN EXPERT WITH A JOYSTICK!"
+        defb 0
+        defm "    NOT SHABBY AT ALL!    "
+        defb 0
+
+; what is heard when he is caught.  The snake, Ugg and Wrongway make a noise
+; whose pitch comes from tone generator 0
+knockq: ld a,(knocked)
+        cp 2
+        ld hl,nzsnk
+        jr z,nz1
+        ld hl,nzugg
+        jr nc,nz1
+        or a
+        ret z
+        ld a,KNOCK              ; a ball: the knock
+        jp speak
+nz1:    ld de,&141e             ; no tone on channel 0
+        call saadi
+        ld de,&1501             ; but noise
+        call saadi
+        ld de,&1603
+        call saadi
+nz2:    ld a,(hl)
+        inc hl
+        ld e,(hl)
+        inc hl
+        cp e                    ; two 255s end it
+        jp z,sndinit
+        push de
+        ld e,a
+        ld d,8
+        call saadi
+        pop de
+        ld a,e
+        rrca
+        rrca
+        rrca
+        rrca
+        and 7
+        push de
+        ld e,a
+        ld d,16
+        call saadi
+        pop de
+        ld a,e
+        and 15
+        ld e,a
+        rlca
+        rlca
+        rlca
+        rlca
+        or e
+        ld e,a
+        ld d,0
+        call saadi
+        call waitfr
+        call waitfr
+        jr nz2
+
+; one player: his score is also the high score once he has passed it
+hsbest: ld a,(nplay)
+        dec a
+        ret nz
+        ld hl,score
+        ld de,hitab+3
+        ld b,3
+hsx1:   ld a,(de)
+        cp (hl)
+        jr c,hsx2
+        ret nz
+        inc hl
+        inc de
+        djnz hsx1
+        ret
+hsx2:   ld hl,score
+        ld b,3
+        ld de,&8000+10*128+102
+        jp pbcd
+
+HSEND:  EQU $

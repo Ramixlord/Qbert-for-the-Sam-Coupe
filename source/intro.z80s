@@ -1,0 +1,58 @@
+; ======================================================================
+;  Intro: plays the Lightning Studios intro, then has the DOS fetch the
+;  loading screen and goes on to loader.z80s, which is in the same file.
+;
+;  mkdisk.py puts this and data/intro.bin in one file, which the DOS runs
+;  when the machine is started: this code in the last 256 bytes of page 9,
+;  the intro in pages 10 and 11.  The intro is a finished program for &8000.
+;  It uses the picture memory in use at the time, and returns with that
+;  memory cleared and everything else as it was.
+; ======================================================================
+HMPR:   equ 251
+INTPG:  equ 10
+PICPG:  equ 8
+PALTAB: equ &55d8               ; the ROM sets the colours from here
+SAFE:   equ &7800               ; free with no BASIC program in memory
+DIFA:   equ &4b50               ; where the DOS leaves the header it found
+HGTHD:  equ 129                 ; DOS: find a file and fetch its header
+HLOAD:  equ 130                 ; DOS: load it
+
+        org &bf00
+        dump 1,&3f00
+        di
+        ld hl,PALTAB            ; everything black before and after it
+        ld de,PALTAB+1
+        ld bc,39
+        ld (hl),0
+        ldir
+        ld hl,rest              ; it goes at &8000, so carry on from low
+        ld de,SAFE              ; memory
+        ld bc,restend-rest
+        ldir
+        jp SAFE
+
+rest:   EQU $
+        ld a,INTPG
+        out (HMPR),a
+        call &8000
+        ld ix,file-rest+SAFE    ; (IX is where the DOS looks for the name)
+        rst 8
+        defb HGTHD
+        ld a,PICPG
+        out (HMPR),a
+        ld hl,&8000
+        ld a,(DIFA+34)
+        ld c,a
+        ld de,(DIFA+35)
+        ld ix,file-rest+SAFE
+        rst 8
+        defb HLOAD
+        di
+        ld a,PICPG+1            ; the loader, after the picture
+        out (HMPR),a
+        jp &a100
+file:   defb 19
+        defm "picture       "
+        defs 1
+        defs 64
+restend: EQU $
